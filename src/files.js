@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
 import { HttpError, uploadFolder } from './store.js';
 import { sandboxCommand } from './codex.js';
 
@@ -8,7 +10,8 @@ const preview = `
 import { constants, closeSync, fstatSync, lstatSync, openSync, readdirSync, readSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
-const [root, relative, mode] = process.argv.slice(1);
+const [root, relative, mode, hiddenRootEntries] = process.argv.slice(1);
+const hidden = JSON.parse(hiddenRootEntries);
 function readProject() {
   let target = root;
   for (const part of relative ? relative.split('/') : []) {
@@ -18,6 +21,7 @@ function readProject() {
   if (mode === 'list') {
     const entries = readdirSync(target, { withFileTypes: true })
       .filter(entry => (entry.isDirectory() || entry.isFile()) && !['.codex', '.agents', ${JSON.stringify(uploadFolder)}].includes(entry.name))
+      .filter(entry => relative || !hidden.includes(entry.name))
       .map(entry => ({ name: entry.name, directory: entry.isDirectory() }))
       .sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name));
     return { entries: entries.slice(0, 400), limited: entries.length > 400 };
@@ -56,7 +60,14 @@ export async function projectFiles(directory, relative, mode) {
       (relative && relative.split('/').some(part => !part || ['.', '..', '.codex', '.agents'].includes(part)))) {
     throw new HttpError(400, '文件路径无效。');
   }
-  const command = sandboxCommand(directory, [process.execPath, '--input-type=module', '--eval', preview, '--', directory, relative, mode]);
+  // Codex's Linux sandbox can mount empty read-only placeholders at these paths.
+  const virtualEntries = process.platform === 'linux' ? ['.git', '.aws'].filter(name => {
+    const entry = lstatSync(join(directory, name), { throwIfNoEntry: false });
+    return !entry?.isDirectory() && !entry?.isFile();
+  }) : [];
+  if (virtualEntries.includes(relative.split('/')[0])) throw new HttpError(404, '文件或目录不存在，或无法预览。');
+  const command = sandboxCommand(directory, [process.execPath, '--input-type=module', '--eval', preview,
+    '--', directory, relative, mode, JSON.stringify(virtualEntries)]);
   let result;
   try {
     const { stdout } = await run(command.executable, command.args, { timeout: 5000, maxBuffer: 2_000_000, env: command.env });

@@ -1,8 +1,8 @@
-# Codex 工作台
+# AI 工作台
 
-在一台 Linux 或 macOS 主机上运行的多用户 Codex 网页工作台。用户自助注册，在各自的项目里使用 Codex、上传资料和预览网站。所有网页账户共用宿主机 上的 Codex 登录和模型用量。
+在 Linux 或 macOS 主机上运行的多用户 AI 网页工作台。用户可以在自己的项目里用 Agent 开发应用、上传资料和预览网站。工作台默认使用 Codex，Linux 上也可使用 DeepSeek Harness。
 
-[第一版需求](prompt.txt)
+[项目需求与验收](prompt.txt) · [设计文档与处理流程图](DESIGN.md)
 
 ## 启动工作台
 
@@ -15,16 +15,16 @@
 | 局域网（默认） | `npm start` | 终端显示的 `https://<宿主机的局域网地址>:8765`。本机入口也可用。 |
 | 仅宿主机 | `npm run start:local` | [http://127.0.0.1:8765](http://127.0.0.1:8765) |
 
-局域网设备首次访问时，从宿主机 复制终端显示的公开证书 `ca.crt`，并在客户端设为受信任。默认路径是 `.workbench-data/tls/ca/ca.crt`。工作台和项目预览使用同一个证书颁发机构。私钥 `ca.key` 保存在宿主机。 [macOS 证书信任说明](https://support.apple.com/guide/keychain-access/kyca11871/mac)
+局域网设备首次访问时，从宿主机复制终端显示的公开证书 `ca.crt`，并在客户端设为受信任。默认路径是 `.workbench-data/tls/ca/ca.crt`。工作台和项目预览使用同一个证书颁发机构。私钥 `ca.key` 保存在宿主机。 [macOS 证书信任说明](https://support.apple.com/guide/keychain-access/kyca11871/mac)
 
 如果 Linux 主机启用了入站防火墙，从实际局域网网段放行工作台 TCP 端口 `8765`。使用预览时，同样放行 TCP 端口 `49152–49215`，或所配置的预览端口范围。切换网卡或 DHCP 分配新地址后，重启工作台以更新监听地址和证书。客户端重新打开启动日志中显示的地址即可。
 
-## 项目、对话与附件
+## 使用项目
 
-1. 打开工作台，注册或登录。
-2. 创建项目和会话，输入消息。Codex 的输出会实时显示，可用「规划模式」先讨论方案。
-3. 普通问句直接用聊天消息回复。执行中的结构化提问会显示答题卡，提交后原运行继续。刷新页面可以重新打开仍待回答的问题。
-4. 点击「项目文件」可浏览项目目录、预览 UTF-8 文本，或上传资料。对话里的「添加附件」会把资料上传到当前项目并附到下一条消息。已经上传的资料也可以从项目文件里选中并附到消息。
+1. 注册或登录工作台，在侧栏创建或打开项目。
+2. 在项目页直接发消息。每个项目有独立的消息历史、工作目录和预览。同一个项目里的后续消息会继续使用该项目的工作目录。不同应用可以分别创建项目。
+3. 点击「项目文件」浏览目录、预览 UTF-8 文本或上传资料。输入框旁的「添加附件」会上传文件并附到下一条消息。也可以从项目文件里选中已经上传的资料。
+4. 使用 Codex 时，普通问题直接在输入框里回答。执行过程中显示的答题卡会把回答送回当前任务。刷新页面后，仍待回答的问题会重新显示。
 
 PNG、JPEG、WebP 图片可以预览并作为视觉输入发给 Codex。其他资料保留原文件，Codex 可按项目相对路径读取。
 
@@ -34,6 +34,28 @@ PNG、JPEG、WebP 图片可以预览并作为视觉输入发给 Codex。其他�
 | 单张支持的图片 | 10 MiB |
 | 单条消息 | 6 个附件，图片总计 20 MiB |
 | 单个项目 | 512 MiB |
+
+## 全局 Agent 设置
+
+在侧栏「设置」里选择 Agent。默认是 Codex。已登录用户保存设置后，所有网页账户和项目都会同步。正在执行的任务完成当前轮，已有项目从下一条消息开始使用新 Agent，并带上该项目近期的消息作为上下文。所有网页账户共享宿主机配置的模型登录或用量。
+
+## 规划模式
+
+勾选输入框下方的「规划模式」后发送需求，Agent 会先分析、查看项目文件并给出方案。确认后，取消勾选，再发送「按这个方案执行」。网页上的复选框旁有常驻说明。
+
+## 在 Linux 上配置 DeepSeek Harness
+
+DeepSeek Harness 可复用运行工作台的 Linux 用户已有的 DeepSeek 登录。项目在独立的 Bubblewrap 沙盒中运行。模型请求经宿主机发送，登录凭据留在宿主机。规划模式下项目目录为只读。
+
+| 环境变量 | 配置 |
+| --- | --- |
+| `WORKBENCH_DEEPSEEK_DIR` | DeepSeek Harness npm 包目录，默认 `/usr/local/lib/node_modules/@deepseek-ai/dsh` |
+| `WORKBENCH_DEEPSEEK_HOME` | 已登录的 Harness 配置目录，默认沿用 `DSH_HOME` 或 `~/.dsh` |
+| `WORKBENCH_DEEPSEEK_MODEL` | 可选，传给 Harness 的 `DSH_MODEL` |
+
+管理员也可选用 Anthropic Messages 兼容的 HTTPS API，设置 `WORKBENCH_DEEPSEEK_API_KEY` 和 `WORKBENCH_DEEPSEEK_API_BASE` 覆盖本机登录。
+
+工作台实时显示 DeepSeek 的任务阶段和答复文字。DeepSeek Harness 可按项目路径读取附件。网页里的结构化追问和直接图片输入由 Codex 提供。
 
 ## 预览项目网页
 
@@ -45,25 +67,25 @@ PNG、JPEG、WebP 图片可以预览并作为视觉输入发给 Codex。其他�
 | Node Web 服务 | 选择「启动 Web 服务」，填写 `npm run dev` 等前台命令。项目需已具备运行所需依赖，预览支持一个 HTTP 监听器。 |
 | 支持 Unix Socket 的其他服务 | 在启动命令中使用工作台提供的 `$WORKBENCH_PREVIEW_SOCKET`。例如 `uvicorn app:app --uds "$WORKBENCH_PREVIEW_SOCKET"`。 |
 
-局域网模式给每个运行中的项目预览分配独立的 HTTPS 端口，默认范围为 `49152–49215`。从远程设备打开预览时，请用工作台生成的完整链接，客户端需要能连接到该端口。仅本机模式下的预览链接只在宿主机 上使用。
+局域网模式给每个运行中的项目预览分配独立的 HTTPS 端口，默认范围为 `49152–49215`。从远程设备打开预览时，请用工作台生成的完整链接，客户端需要能连接到该端口。仅本机模式下的预览链接只在宿主机上使用。
 
-预览进程独立于 Codex 对话，关闭会话后仍会运行。点击「停止预览」或关闭工作台会结束进程。工作台重启后需要重新启动预览。
+每个项目可以独立启动或停止预览。切换项目后，已启动的预览仍会运行。工作台关闭时会结束全部预览，重启后可以按项目重新启动。
 
 ## 局域网域名与端口
 
-如果局域网 DNS 中已有指向这台宿主机 的域名，可用下面的命令启动。将示例域名换成你的域名。
+如果局域网 DNS 中已有指向这台宿主机的域名，可用下面的命令启动。将示例域名换成你的域名。
 
 ```bash
 WORKBENCH_LAN_HOSTNAME=codex.example.com npm start
 ```
 
-生成的证书包含 宿主机的局域网 IP 和配置的域名。通过域名打开工作台时，预览链接也会使用该域名。若使用端口映射或反向代理，客户端必须能经过同一入口访问分配给预览的端口。工作台和项目预览使用各自的端口。
+生成的证书包含宿主机的局域网 IP 和配置的域名。通过域名打开工作台时，预览链接也会使用该域名。若使用端口映射或反向代理，客户端必须能经过同一入口访问分配给预览的端口。工作台和项目预览使用各自的端口。
 
 | 环境变量 | 用途 | 默认值 |
 | --- | --- | --- |
 | `PORT` | 工作台端口 | `8765` |
-| `WORKBENCH_LAN_ADDRESS` | 选择 宿主机上已启用的局域网 IPv4 地址 | 默认路由接口的私有 IPv4 地址 |
-| `WORKBENCH_LAN_HOSTNAME` | 已解析到 宿主机的局域网域名，填写纯域名 | 使用局域网 IP |
+| `WORKBENCH_LAN_ADDRESS` | 选择宿主机上已启用的局域网 IPv4 地址 | 默认路由接口的私有 IPv4 地址 |
+| `WORKBENCH_LAN_HOSTNAME` | 已解析到宿主机的局域网域名，填写纯域名 | 使用局域网 IP |
 | `WORKBENCH_PREVIEW_PORTS` | 局域网预览端口范围，格式为 `起始端口-结束端口` | `49152-49215` |
 | `WORKBENCH_DATA_DIR` | 数据目录 | 本仓库下的 `.workbench-data/` |
 | `WORKBENCH_CODEX` | 工作台调用的 Codex 可执行文件 | `codex` |
@@ -72,9 +94,12 @@ WORKBENCH_LAN_HOSTNAME=codex.example.com npm start
 
 | 路径 | 内容 |
 | --- | --- |
-| `.workbench-data/workbench.sqlite` | 网页账户、登录会话、项目和对话记录、附件索引 |
+| `.workbench-data/workbench.sqlite` | 网页账户、登录会话、全局 Agent 设置、项目消息和附件索引 |
 | `.workbench-data/workspaces/<用户 ID>/<项目 ID>/` | 项目文件。上传的资料保存在项目内的 `.workbench-uploads/` |
 | `.workbench-data/codex/` | 工作台专用的 Codex 运行数据、对话状态和导入的凭据 |
+| `.workbench-data/agent-chats/<会话 ID>/` | DeepSeek Harness 的会话状态 |
 | `.workbench-data/tls/ca/` | 局域网公开证书和对应的私钥 |
 
-工作台按账户和项目检查资源归属。每个项目同一时间可运行一轮 Codex 对话。Codex 命令使用平台的 Codex 文件沙盒，Linux 预览进程使用 Bubblewrap 的文件与网络隔离。项目内的上传资料对 Codex 命令为只读，项目命令的直接网络访问和权限提升关闭。工作台在沙盒外管理预览的 HTTPS 端口。
+工作台按账户和项目检查资源归属。每个项目同一时间可运行一轮 Agent 任务。Codex 命令使用平台的 Codex 文件沙盒，Linux 预览进程使用 Bubblewrap 的文件与网络隔离。项目内的上传资料对 Codex 命令为只读，项目命令的直接网络访问和权限提升关闭。工作台在沙盒外管理预览的 HTTPS 端口。
+
+升级已有部署时，同一项目的旧会话会合并为该项目的消息历史，原有消息顺序和项目文件会保留。日常提交 Git 时，`.workbench-data/` 中的数据库、工作目录、凭据和证书留在宿主机。

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { constants, createReadStream, openSync, readFileSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { db, authenticate, clearSessionCookie, login, session, createProject, projectPath, HttpError } from './store.js';
+import { agentList, requireAgent } from './agents.js';
 import { snapshot, subscribe, startTurn, stopTurn, answerQuestion, shutdownTurns } from './codex.js';
 import { projectFiles } from './files.js';
 import { prepareLan } from './lan.js';
@@ -31,12 +32,24 @@ const assets = new Map([
 ].map(([route, [file, type]]) => [route, { type, data: readFileSync(new URL(`../public/${file}`, import.meta.url)) }]));
 
 const streams = new Map();
+const settingsListeners = new Set();
 const getProject = db.prepare('SELECT * FROM projects WHERE id = ? AND user_id = ?');
-const getChat = db.prepare(`
-  SELECT chats.* FROM chats JOIN projects ON projects.id = chats.project_id
-  WHERE chats.id = ? AND projects.user_id = ?
+const getProjectChat = db.prepare('SELECT * FROM chats WHERE project_id = ?');
+const createProjectChat = db.prepare(`
+  INSERT INTO chats (id, project_id, title, updated, agent) VALUES (?, ?, ?, ?, ?)
+  ON CONFLICT(project_id) DO NOTHING
 `);
+const readAgent = db.prepare('SELECT agent FROM workbench_settings WHERE id = 1');
+const setAgent = db.prepare('INSERT INTO workbench_settings (id, agent) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET agent = excluded.agent');
+const currentAgent = () => readAgent.get()?.agent || 'codex';
 let pendingAuth = 0;
+
+function projectChat(project) {
+  const chat = getProjectChat.get(project.id);
+  if (chat) return chat;
+  createProjectChat.run(randomUUID(), project.id, project.name, Date.now(), currentAgent());
+  return getProjectChat.get(project.id);
+}
 
 function json(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -70,7 +83,7 @@ async function sendUpload(res, item, download) {
 
 function eventStream(req, res, user, chatId, secure) {
   const group = streams.get(user.hash) || new Set();
-  if (group.size >= 10) throw new HttpError(429, '打开的会话页面过多。');
+  if (group.size >= 10) throw new HttpError(429, '打开的项目页面过多。');
   streams.set(user.hash, group);
   group.add(res);
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });
@@ -80,7 +93,9 @@ function eventStream(req, res, user, chatId, secure) {
     if (res.writableLength > 1_000_000) return res.destroy();
     res.write(`data: ${JSON.stringify(state)}\n\n`);
   };
-  const unsubscribe = subscribe(chatId, send);
+  const settings = agent => send({ agent });
+  const unsubscribe = chatId ? subscribe(chatId, send) : () => settingsListeners.delete(settings);
+  if (!chatId) settingsListeners.add(settings);
   const heartbeat = setInterval(() => {
     if (!session(req, secure)) res.end();
     else res.write(': heartbeat\n\n');
@@ -91,7 +106,8 @@ function eventStream(req, res, user, chatId, secure) {
     group.delete(res);
     if (!group.size) streams.delete(user.hash);
   });
-  send(snapshot(chatId));
+  if (chatId) send(snapshot(chatId));
+  else settings(currentAgent());
 }
 
 async function serve(req, res, secure) {
@@ -139,16 +155,24 @@ async function serve(req, res, secure) {
       res.setHeader('Set-Cookie', clearSessionCookie(secure));
       return json(res, 200, {});
     }
+    if (method === 'GET' && pathname === '/api/settings/events') return eventStream(req, res, user, null, secure);
+    if (method === 'POST' && pathname === '/api/settings') {
+      const { agent } = await body(req);
+      requireAgent(agent);
+      setAgent.run(agent);
+      for (const listener of settingsListeners) listener(agent);
+      return json(res, 200, { defaultAgent: agent });
+    }
     if (pathname === '/api/projects') {
       if (method === 'GET') {
         const projects = db.prepare('SELECT id, name FROM projects WHERE user_id = ? ORDER BY name COLLATE NOCASE').all(user.id);
-        return json(res, 200, { projects });
+        return json(res, 200, { projects, agents: agentList(), defaultAgent: currentAgent() });
       }
       return json(res, 201, createProject(user.id, (await body(req)).name));
     }
-    const projectMatch = pathname.match(/^\/api\/projects\/([a-f0-9-]+)\/(chats|files|file|preview(?:\/stop)?|uploads(?:\/([a-f0-9-]+))?)$/);
+    const projectMatch = pathname.match(/^\/api\/projects\/([a-f0-9-]+)\/(events|turn|stop|answers(?:\/([a-f0-9-]+))|files|file|preview(?:\/stop)?|uploads(?:\/([a-f0-9-]+))?)$/);
     if (projectMatch) {
-      const [, id, action, uploadId] = projectMatch;
+      const [, id, action, questionId, uploadId] = projectMatch;
       const project = getProject.get(id, user.id);
       if (!project) throw new HttpError(404, '项目不存在。');
       if (action === 'preview') {
@@ -168,39 +192,26 @@ async function serve(req, res, secure) {
         if (method === 'GET') return json(res, 200, { uploads: listUploads(project) });
         return json(res, 201, await createUpload(req, project, searchParams.get('name')));
       }
-      if (action === 'chats' && method === 'GET') {
-        const chats = db.prepare('SELECT id, title, updated FROM chats WHERE project_id = ? ORDER BY updated DESC').all(id);
-        return json(res, 200, { chats });
+      if (method === 'GET' && action === 'events') {
+        return eventStream(req, res, user, projectChat(project).id, secure);
       }
-      if (action === 'chats') {
-        const chat = { id: randomUUID(), title: '新会话', updated: Date.now() };
-        db.prepare('INSERT INTO chats (id, project_id, title, updated) VALUES (?, ?, ?, ?)').run(chat.id, id, chat.title, chat.updated);
-        return json(res, 201, chat);
-      }
-      if (method === 'GET') {
-        const directory = projectPath(project);
-        return json(res, 200, await projectFiles(directory, searchParams.get('path') || '', action === 'files' ? 'list' : 'read'));
-      }
-    }
-    const chatMatch = pathname.match(/^\/api\/chats\/([a-f0-9-]+)\/(events|turn|stop|answers\/([a-f0-9-]+))$/);
-    if (chatMatch) {
-      const [, chatId, action, questionId] = chatMatch;
-      const chat = getChat.get(chatId, user.id);
-      if (!chat) throw new HttpError(404, '会话不存在。');
-      if (method === 'GET' && action === 'events') return eventStream(req, res, user, chatId, secure);
       if (method === 'POST' && action === 'turn') {
         const { text, plan, attachments } = await body(req);
-        const project = getProject.get(chat.project_id, user.id);
-        startTurn(chat, project, text, plan === true, turnUploads(project, attachments));
+        startTurn(projectChat(project), project, currentAgent(), text, plan === true, turnUploads(project, attachments));
         return json(res, 202, {});
       }
       if (method === 'POST' && action === 'stop') {
-        await stopTurn(chatId);
+        const chat = getProjectChat.get(id);
+        if (chat) await stopTurn(chat.id);
         return json(res, 200, {});
       }
       if (method === 'POST' && questionId) {
-        answerQuestion(chatId, questionId, (await body(req)).answers);
+        answerQuestion(projectChat(project).id, questionId, (await body(req)).answers);
         return json(res, 200, {});
+      }
+      if (method === 'GET' && ['files', 'file'].includes(action)) {
+        const directory = projectPath(project);
+        return json(res, 200, await projectFiles(directory, searchParams.get('path') || '', action === 'files' ? 'list' : 'read'));
       }
     }
     throw new HttpError(404, '找不到该页面。');

@@ -21,6 +21,9 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, salt TEXT NOT NULL, password TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS workbench_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1), agent TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS sessions (
     hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), expires INTEGER NOT NULL
   );
@@ -41,6 +44,35 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS attachments_project ON attachments(project_id);
 `);
+
+if (!db.prepare('PRAGMA table_info(chats)').all().some(column => column.name === 'agent')) {
+  db.exec("ALTER TABLE chats ADD COLUMN agent TEXT NOT NULL DEFAULT 'codex'");
+}
+
+if (!db.prepare('PRAGMA table_info(messages)').all().some(column => column.name === 'agent')) {
+  db.exec(`BEGIN;
+    ALTER TABLE messages ADD COLUMN agent TEXT;
+    UPDATE messages SET agent = (SELECT agent FROM chats WHERE chats.id = messages.chat_id)
+      WHERE role = 'assistant';
+    COMMIT;
+  `);
+}
+
+if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'chats_one_per_project'").get()) {
+  db.exec(`BEGIN;
+    CREATE TEMP TABLE project_chat_merge AS
+      SELECT id, FIRST_VALUE(id) OVER (PARTITION BY project_id ORDER BY updated DESC, id) AS keep_id
+      FROM chats
+      WHERE project_id IN (SELECT project_id FROM chats GROUP BY project_id HAVING count(*) > 1);
+    UPDATE messages SET chat_id = (SELECT keep_id FROM project_chat_merge WHERE id = messages.chat_id)
+      WHERE chat_id IN (SELECT id FROM project_chat_merge WHERE id <> keep_id);
+    UPDATE chats SET thread_id = NULL WHERE id IN (SELECT keep_id FROM project_chat_merge);
+    DELETE FROM chats WHERE id IN (SELECT id FROM project_chat_merge WHERE id <> keep_id);
+    DROP TABLE project_chat_merge;
+    CREATE UNIQUE INDEX chats_one_per_project ON chats(project_id);
+    COMMIT;
+  `);
+}
 
 const derive = promisify(scrypt);
 const digest = token => createHash('sha256').update(token).digest('hex');
@@ -114,7 +146,7 @@ export function projectPath(project) {
   try { resolved = realpathSync(path); } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  if (resolved !== path) throw new HttpError(409, '项目目录已移动，请在 Mac 上检查工作目录。');
+  if (resolved !== path) throw new HttpError(409, '项目目录已移动，请在宿主机上检查工作目录。');
   return path;
 }
 

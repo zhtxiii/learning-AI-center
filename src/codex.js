@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { chmodSync, copyFileSync, existsSync, lstatSync, renameSync, statSync } from 'node:fs';
+import { launchAgent, requireAgent } from './agents.js';
 import { codexHome, db, HttpError, projectPath, root, uploadFolder } from './store.js';
 
 const executable = process.env.WORKBENCH_CODEX || 'codex';
@@ -177,14 +178,16 @@ export class CodexProcess {
 
 const runs = new Map();
 const listeners = new Map();
-const addMessage = db.prepare('INSERT INTO messages (chat_id, role, text) VALUES (?, ?, ?)');
+const addMessage = db.prepare('INSERT INTO messages (chat_id, role, text, agent) VALUES (?, ?, ?, ?)');
 const updateChat = db.prepare('UPDATE chats SET updated = ? WHERE id = ?');
+const updateThread = db.prepare('UPDATE chats SET thread_id = ?, agent = ? WHERE id = ?');
 
 export function snapshot(chatId) {
   const run = runs.get(chatId);
   return {
-    messages: db.prepare('SELECT role, text FROM messages WHERE chat_id = ? ORDER BY id').all(chatId),
+    messages: db.prepare('SELECT role, text, agent FROM messages WHERE chat_id = ? ORDER BY id').all(chatId),
     active: Boolean(run),
+    agent: run?.agent || null,
     draft: run ? [...run.drafts.values()].join('\n\n') : '',
     activity: run?.activity || '',
     questions: run ? [...run.questions].map(([id, question]) => ({ id, questions: question.questions, submitted: question.submitted })) : []
@@ -220,7 +223,7 @@ function finish(run, note) {
   clearTimeout(run.publishTimer);
   clearTimeout(run.turnTimer);
   runs.delete(run.id);
-  if (note) addMessage.run(run.id, 'status', note);
+  if (note) addMessage.run(run.id, 'status', note, null);
   updateChat.run(Date.now(), run.id);
   run.worker?.end();
   publish(run.id);
@@ -228,7 +231,7 @@ function finish(run, note) {
 
 function saveReply(run, itemId, text) {
   run.drafts.delete(itemId);
-  if (text?.trim()) addMessage.run(run.id, 'assistant', text);
+  if (text?.trim()) addMessage.run(run.id, 'assistant', text, run.agent);
 }
 
 function handleEvent(run, event) {
@@ -277,7 +280,7 @@ function handleEvent(run, event) {
   queuePublish(run);
 }
 
-export function startTurn(chat, project, prompt, plan, attachments = []) {
+export function startTurn(chat, project, id, prompt, plan, attachments = []) {
   if (runs.has(chat.id) || [...runs.values()].some(run => run.projectId === project.id)) {
     throw new HttpError(409, '该项目已有一轮正在运行。');
   }
@@ -291,14 +294,22 @@ export function startTurn(chat, project, prompt, plan, attachments = []) {
   const stored = attachments.length ? `${prompt.trim()}\n\n附件：${attachmentNames.join('、')}`.trim() : message;
 
   const directory = projectPath(project);
-  const run = { id: chat.id, projectId: project.id, drafts: new Map(), questions: new Map(), activity: '正在连接本机 Codex' };
-  run.worker = new CodexProcess(directory, event => handleEvent(run, event), () => finish(run, '本机 Codex 已断开，可以发送新消息继续。'));
+  const thread = chat.agent === id ? chat.thread_id : null;
+  // A vendor thread only belongs to one agent. Bring across recent messages from this chat
+  // when starting a replacement without sending native session IDs to the other provider.
+  const history = thread ? [] : db.prepare(`
+    SELECT role, substr(text, 1, 2000) AS text FROM messages
+    WHERE chat_id = ? AND role IN ('user', 'assistant') ORDER BY id DESC LIMIT 8
+  `).all(chat.id).reverse();
+  const input = history.length ? `当前项目此前的消息（供参考）：\n${JSON.stringify(history)}\n\n用户本轮请求：\n${content}` : content;
+  const agent = requireAgent(id);
+  const run = { id: chat.id, projectId: project.id, agent: id, drafts: new Map(), questions: new Map(), activity: '正在连接 ' + agent.label };
+  if (id === 'codex') {
+    run.worker = new CodexProcess(directory, event => handleEvent(run, event), () => finish(run, '本机 Codex 已断开，可以发送新消息继续。'));
+  }
   runs.set(chat.id, run);
   try {
-    addMessage.run(chat.id, 'user', stored);
-    if (chat.title === '新会话') {
-      db.prepare('UPDATE chats SET title = ? WHERE id = ?').run(Array.from(prompt.trim() || attachmentNames[0]).slice(0, 35).join(''), chat.id);
-    }
+    addMessage.run(chat.id, 'user', stored, null);
   } catch (error) {
     finish(run);
     throw error;
@@ -306,15 +317,52 @@ export function startTurn(chat, project, prompt, plan, attachments = []) {
   updateChat.run(Date.now(), chat.id);
   publish(chat.id);
 
+  if (id !== 'codex') {
+    try {
+      run.worker = launchAgent({
+        agent, chat: { ...chat, thread_id: thread }, directory, plan, prompt: '请只在当前项目工作目录内检查和修改文件。\n\n' + input,
+        onProgress({ activity, text, reset }) {
+          if (runs.get(run.id) !== run) return;
+          run.activity = activity;
+          if (reset) run.drafts.delete('reply');
+          if (text) {
+            const draft = (run.drafts.get('reply') || '') + text;
+            if (draft.length > 1_000_000) return finish(run, '回复过长，本轮已停止。');
+            run.drafts.set('reply', draft);
+          }
+          queuePublish(run);
+        },
+        onDone(result) {
+          if (runs.get(run.id) !== run) return;
+          if (typeof result?.text !== 'string') {
+            const message = result?.providerStatus === 429
+              ? '模型服务返回 429，请检查账号额度或稍后重试。'
+              : '执行失败，请检查宿主机登录状态、模型配额和运行配置。';
+            return finish(run, agent.label + '：' + message);
+          }
+          if (typeof result.thread === 'string' && /^session-[a-f0-9-]{36}$/.test(result.thread)) {
+            updateThread.run(result.thread, id, chat.id);
+          }
+          saveReply(run, 'reply', result.text);
+          finish(run);
+        }
+      });
+      run.turnTimer = setTimeout(() => finish(run, '本轮运行超时，请发送新消息继续。'), 60 * 60 * 1000);
+    } catch {
+      finish(run, '无法启动 ' + agent.label + '，请检查宿主机配置。');
+    }
+    return;
+  }
+
   void (async () => {
     try {
       await run.worker.initialize();
       const params = {
         cwd: directory, runtimeWorkspaceRoots: [directory], approvalPolicy: 'never', permissions: profile,
-        developerInstructions: 'Project commands in this workbench cannot bind TCP ports. When the user wants to open a project website, point them to the project’s 项目预览 button, which starts a managed preview and shows its URL. Give them the static output directory or the exact foreground Node startup command. Do not claim the project is reachable until a preview has been started by the workbench.'
+        developerInstructions: 'Treat the current working directory as the only project root. Use only this project’s files and this conversation’s context. Empty sandbox-protection directories such as .git and .aws can be placeholders and are not evidence of an existing project. Project commands in this workbench cannot bind TCP ports. When the user wants to open a project website, point them to the project’s 项目预览 button, which starts a managed preview and shows its URL. Give them the static output directory or the exact foreground Node startup command. Do not claim the project is reachable until a preview has been started by the workbench.'
       };
-      const info = chat.thread_id
-        ? await run.worker.call('thread/resume', { ...params, threadId: chat.thread_id, excludeTurns: true })
+      const info = thread
+        ? await run.worker.call('thread/resume', { ...params, threadId: thread, excludeTurns: true })
         : await run.worker.call('thread/start', params);
       if (runs.get(run.id) !== run) return;
       if (info.activePermissionProfile?.id !== profile || info.approvalPolicy !== 'never' ||
@@ -322,12 +370,11 @@ export function startTurn(chat, project, prompt, plan, attachments = []) {
         throw new Error('Codex did not select the required project sandbox.');
       }
       run.threadId = info.thread.id;
-      db.prepare('UPDATE chats SET thread_id = ? WHERE id = ?').run(run.threadId, chat.id);
       run.activity = '';
       const result = await run.worker.call('turn/start', {
         threadId: run.threadId,
         input: [
-          { type: 'text', text: content, text_elements: [] },
+          { type: 'text', text: input, text_elements: [] },
           ...attachments.filter(attachment => attachment.image_type).map(attachment => ({ type: 'localImage', path: attachment.path }))
         ],
         collaborationMode: {
@@ -336,6 +383,7 @@ export function startTurn(chat, project, prompt, plan, attachments = []) {
         }
       });
       if (runs.get(run.id) !== run) return;
+      updateThread.run(run.threadId, id, chat.id);
       run.turnId = result.turn.id;
       publish(run.id);
       run.turnTimer = setTimeout(() => finish(run, '本轮运行超时，请发送新消息继续。'), 60 * 60 * 1000);

@@ -6,16 +6,18 @@ const message = byId('message');
 const timeline = byId('timeline');
 const messages = byId('messages');
 const questions = byId('questions');
+const settingsDialog = byId('settings-dialog');
+const settingsForm = byId('settings-form');
 const projectDialog = byId('project-dialog');
 const previewDialog = byId('preview-dialog');
 const previewForm = byId('preview-form');
 const filePanel = byId('files');
 
 const state = {
-  user: null, register: false, projects: [], chats: [], project: null, chat: null,
-  stream: null, snapshot: null, sending: false, filePath: '', fileRequest: 0,
-  messageCount: 0, draft: null, sendingQuestion: new Set(), attachments: [], uploading: false,
-  preview: null, previewBusy: false
+  user: null, register: false, agents: [], defaultAgent: 'codex', projects: [], project: null,
+  stream: null, settingsStream: null, snapshot: null, sending: false, filePath: '', fileRequest: 0,
+  messageCount: 0, draft: null, sendingQuestion: new Set(), attachments: [], uploadsInProgress: new Set(),
+  preview: null, previewsInProgress: new Set()
 };
 
 async function api(path, post, file = false) {
@@ -63,14 +65,16 @@ function closeStream() {
 
 function showAuth() {
   closeStream();
+  state.settingsStream?.close();
+  state.settingsStream = null;
   state.user = null;
   state.projects = [];
-  state.chats = [];
+  state.agents = [];
+  state.defaultAgent = 'codex';
   state.project = null;
-  state.chat = null;
   state.sending = false;
-  state.fileRequest++;
-  filePanel.hidden = true;
+  resetFiles();
+  if (settingsDialog.open) settingsDialog.close();
   if (projectDialog.open) projectDialog.close();
   if (previewDialog.open) previewDialog.close();
   byId('workbench').hidden = true;
@@ -89,32 +93,40 @@ async function openWorkspace(user) {
   byId('chat-error').textContent = '';
   await loadProjects();
   if (state.user !== user) return;
+  state.settingsStream?.close();
+  const settingsStream = new EventSource('/api/settings/events');
+  state.settingsStream = settingsStream;
+  settingsStream.onmessage = ({ data }) => {
+    if (state.settingsStream !== settingsStream) return;
+    state.defaultAgent = JSON.parse(data).agent;
+    if (settingsDialog.open && !settingsForm.querySelector('button[type=submit]').disabled) {
+      settingsForm.elements.agent.value = state.defaultAgent;
+    }
+    renderConversation();
+  };
   const last = localStorage.getItem('project:' + user.name);
-  await chooseProject(state.projects.find(project => project.id === last) || state.projects[0]);
+  chooseProject(state.projects.find(project => project.id === last) || state.projects[0]);
 }
 
 async function loadProjects() {
   const user = state.user;
-  const { projects } = await api('/projects');
+  const { projects, agents, defaultAgent } = await api('/projects');
   if (state.user !== user) return;
   state.projects = projects;
+  state.agents = agents;
+  state.defaultAgent = defaultAgent;
   renderLists();
 }
 
 function renderLists() {
   byId('projects').replaceChildren(...(state.projects.length
     ? state.projects.map(project => navItem(project.name, project.id === state.project?.id, () => {
-      if (project !== state.project) chooseProject(project).catch(showChatError);
+      if (project !== state.project) chooseProject(project);
     }))
     : [element('p', '暂无项目', 'nav-hint')]));
-  byId('chats').replaceChildren(...(state.chats.length
-    ? state.chats.map(chat => navItem(chat.title, chat.id === state.chat?.id, () => chooseChat(chat)))
-    : [element('p', state.project ? '暂无会话' : '选择项目后显示', 'nav-hint')]));
-  byId('new-chat').disabled = !state.project;
   byId('files-toggle').disabled = !state.project;
   byId('preview-project').disabled = !state.project;
   byId('project-name').textContent = state.project?.name || '工作区';
-  byId('chat-name').textContent = state.chat?.title || '';
 }
 
 function resetConversation() {
@@ -127,43 +139,25 @@ function resetConversation() {
   state.attachments = [];
   renderAttachments();
   message.value = '';
+  byId('plan').checked = false;
   byId('chat-error').textContent = '';
   renderConversation();
 }
 
-async function chooseProject(project) {
+function chooseProject(project) {
   if (!state.user) return;
   const user = state.user;
   closeStream();
   state.project = project || null;
-  state.chat = null;
-  state.chats = [];
   state.sending = false;
-  filePanel.hidden = true;
-  state.fileRequest++;
-  byId('upload-status').hidden = true;
-  byId('files-toggle').setAttribute('aria-pressed', false);
+  resetFiles();
+  state.preview = null;
+  if (previewDialog.open) previewDialog.close();
   resetConversation();
   renderLists();
   if (!project) return;
   localStorage.setItem('project:' + user.name, project.id);
-  const { chats } = await api('/projects/' + project.id + '/chats');
-  if (state.user !== user || state.project !== project) return;
-  state.chats = chats;
-  const last = localStorage.getItem('chat:' + project.id);
-  chooseChat(chats.find(chat => chat.id === last) || chats[0]);
-}
-
-function chooseChat(chat) {
-  if (chat && chat.id === state.chat?.id) return;
-  closeStream();
-  state.chat = chat || null;
-  state.sending = false;
-  resetConversation();
-  renderLists();
-  if (!chat) return;
-  localStorage.setItem('chat:' + state.project.id, chat.id);
-  const stream = new EventSource('/api/chats/' + chat.id + '/events');
+  const stream = new EventSource('/api/projects/' + project.id + '/events');
   state.stream = stream;
   stream.onmessage = event => {
     if (state.stream !== stream) return;
@@ -176,44 +170,58 @@ function chooseChat(chat) {
     try {
       const { user } = await api('/me');
       if (!user && state.stream === stream) showAuth();
-    } catch (error) { showChatError(error); }
+    } catch (error) { if (state.stream === stream) showChatError(error); }
   };
+}
+
+function chatAgent() {
+  const id = state.snapshot?.agent || state.defaultAgent;
+  return state.agents.find(agent => agent.id === id) ||
+    { label: '已停用的 Agent', available: false, reason: '请在设置中选择可用的 Agent。' };
 }
 
 function renderConversation() {
   const snapshot = state.snapshot;
   const entries = snapshot?.messages || [];
-  const hasChat = Boolean(state.chat);
+  const hasProject = Boolean(state.project);
+  const uploading = state.uploadsInProgress.has(state.project?.id);
   const showEmpty = !entries.length && !snapshot?.draft;
   byId('empty').hidden = !showEmpty;
-  composer.hidden = !hasChat;
-  byId('empty-title').textContent = hasChat ? '开始本轮对话' : state.project ? '新建一个会话' : '创建第一个项目';
-  byId('empty-description').textContent = hasChat ? '告诉 Codex 你想在这个项目里做什么。'
-    : state.project ? '在当前项目中打开一个 Codex 会话。' : '每个项目都有自己的目录和 Codex 会话。';
-  byId('empty-action').hidden = hasChat;
-  byId('empty-action').textContent = state.project ? '新建会话' : '创建项目';
+  composer.hidden = !hasProject;
+  byId('empty-title').textContent = hasProject ? '开始这个项目' : '创建第一个项目';
+  const agent = chatAgent();
+  byId('chat-agent').textContent = hasProject ? agent.label : '';
+  byId('empty-description').textContent = hasProject ? '告诉 ' + agent.label + ' 你想在这个项目里做什么。'
+    : '每个项目都有自己的目录和预览。';
+  message.placeholder = '给 ' + agent.label + ' 发消息';
+  byId('empty-action').hidden = hasProject;
 
   const atEnd = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 120;
   state.draft?.remove();
   for (const entry of entries.slice(state.messageCount)) messages.append(renderMessage(entry));
   state.messageCount = entries.length;
-  state.draft = snapshot?.draft ? renderMessage({ role: 'assistant', text: snapshot.draft }) : null;
+  state.draft = snapshot?.draft ? renderMessage({ role: 'assistant', text: snapshot.draft, agent: snapshot.agent }) : null;
   if (state.draft) messages.append(state.draft);
   if (atEnd) timeline.scrollTop = timeline.scrollHeight;
 
   renderQuestions(snapshot?.questions || []);
   const connected = state.stream?.readyState === EventSource.OPEN;
-  byId('send').disabled = !connected || !snapshot || snapshot.active || state.sending || state.uploading || (!message.value.trim() && !state.attachments.length);
-  byId('attach-files').disabled = state.uploading || state.sending;
-  byId('upload-files').disabled = state.uploading;
+  byId('send').disabled = !agent.available || !connected || !snapshot || snapshot.active || state.sending || uploading || (!message.value.trim() && !state.attachments.length);
+  byId('attach-files').disabled = !agent.available || uploading || state.sending;
+  message.disabled = !agent.available;
+  byId('plan').disabled = !agent.available;
+  byId('upload-files').disabled = uploading;
   byId('stop').hidden = !snapshot?.active;
-  byId('activity').textContent = !hasChat ? '' : state.uploading ? '正在上传' : !connected ? '连接中' : snapshot?.activity
-    || (snapshot?.active ? (snapshot.questions.length ? '等待回答' : 'Codex 正在运行') : '');
+  byId('activity').textContent = !hasProject ? '' : uploading ? '正在上传' : !connected ? '连接中' : (!agent.available ? agent.reason : snapshot?.activity)
+    || (snapshot?.active ? (snapshot.questions.length ? '等待回答' : agent.label + ' 正在运行') : '');
 }
 
 function renderMessage(entry) {
   const post = element('article', '', 'message ' + entry.role);
-  if (entry.role !== 'status') post.append(element('header', entry.role === 'user' ? '你' : 'Codex'));
+  if (entry.role !== 'status') {
+    const label = state.agents.find(agent => agent.id === entry.agent)?.label || 'Agent';
+    post.append(element('header', entry.role === 'user' ? '你' : label));
+  }
   post.append(element('div', entry.text, 'content'));
   return post;
 }
@@ -277,20 +285,20 @@ function questionCard(request) {
   card.append(submit);
   card.addEventListener('submit', async event => {
     event.preventDefault();
-    const chat = state.chat;
-    if (!chat || state.sendingQuestion.has(request.id)) return;
+    const project = state.project;
+    if (!project || state.sendingQuestion.has(request.id)) return;
     const answers = Object.fromEntries(selectors.map(field => [field.id, field.read()]));
     if (Object.values(answers).some(value => !value)) return showChatError(new Error('请回答卡片上的每个问题。'));
     byId('chat-error').textContent = '';
     state.sendingQuestion.add(request.id);
     renderQuestions(state.snapshot?.questions || []);
     try {
-      await api('/chats/' + chat.id + '/answers/' + request.id, { answers });
+      await api('/projects/' + project.id + '/answers/' + request.id, { answers });
     } catch (error) {
-      if (state.chat === chat) showChatError(error);
+      if (state.project === project) showChatError(error);
     } finally {
       state.sendingQuestion.delete(request.id);
-      if (state.chat === chat) renderQuestions(state.snapshot?.questions || []);
+      if (state.project === project) renderQuestions(state.snapshot?.questions || []);
     }
   });
   return card;
@@ -307,6 +315,7 @@ function newProject() {
 }
 
 function renderPreview() {
+  const busy = state.previewsInProgress.has(state.project?.id);
   const running = state.preview?.status === 'running';
   const started = running || state.preview?.status === 'starting';
   const useCommand = previewForm.elements.mode.value === 'command';
@@ -315,47 +324,54 @@ function renderPreview() {
   byId('preview-command').hidden = !useCommand;
   previewForm.elements.command.required = useCommand && !started;
   byId('start-preview').hidden = started;
-  byId('start-preview').disabled = state.previewBusy;
+  byId('start-preview').disabled = busy;
   byId('stop-preview').hidden = !started;
-  byId('stop-preview').disabled = state.previewBusy;
+  byId('stop-preview').disabled = busy;
   const open = byId('open-preview');
   open.hidden = !running;
   if (running) open.href = state.preview.url;
   else open.removeAttribute('href');
-  byId('preview-status').textContent = state.previewBusy ? '正在处理…' : running
+  byId('preview-status').textContent = busy ? '正在处理…' : running
     ? `预览正在运行，端口 ${state.preview.port}。` : started ? '预览正在启动。' : '';
 }
 
 async function updatePreview(project, action = '', options) {
-  state.previewBusy = true;
+  state.previewsInProgress.add(project.id);
   byId('preview-error').textContent = '';
   renderPreview();
   try {
     const status = await api('/projects/' + project.id + '/preview' + action, options);
-    if (state.project === project) state.preview = status;
+    if (state.project?.id === project.id) state.preview = status;
   } catch (error) {
-    if (state.project === project) byId('preview-error').textContent = error.message;
+    if (state.project?.id === project.id) byId('preview-error').textContent = error.message;
   } finally {
-    state.previewBusy = false;
-    renderPreview();
+    state.previewsInProgress.delete(project.id);
+    if (state.project?.id === project.id) renderPreview();
   }
 }
 
-async function newChat() {
-  const project = state.project;
-  if (!project || byId('new-chat').disabled) return;
-  byId('new-chat').disabled = true;
-  try {
-    const chat = await api('/projects/' + project.id + '/chats', {});
-    if (state.project !== project) return;
-    state.chats.unshift(chat);
-    chooseChat(chat);
-    message.focus();
-  } catch (error) {
-    if (state.project === project) showChatError(error);
-  } finally {
-    if (state.project === project) byId('new-chat').disabled = false;
+function openSettings() {
+  const select = settingsForm.elements.agent;
+  select.replaceChildren(...state.agents.map(agent => {
+    const option = element('option', agent.label + (agent.available ? '' : '（' + agent.reason + '）'));
+    option.value = agent.id;
+    option.disabled = !agent.available;
+    return option;
+  }));
+  select.value = state.defaultAgent;
+  byId('settings-error').textContent = '';
+  settingsDialog.showModal();
+}
+
+function resetFiles() {
+  state.filePath = '';
+  state.fileRequest++;
+  filePanel.hidden = true;
+  byId('files-toggle').setAttribute('aria-pressed', false);
+  for (const name of ['file-list', 'file-path', 'file-preview', 'upload-preview', 'upload-status']) {
+    byId(name).replaceChildren();
   }
+  for (const name of ['parent-dir', 'file-preview', 'upload-preview', 'upload-status']) byId(name).hidden = true;
 }
 
 async function listFiles(path) {
@@ -434,7 +450,7 @@ function viewUpload(item) {
   const link = element('a', '下载资料', 'text-button');
   link.href = url + '?download=1';
   preview.replaceChildren(element('h3', item.name, 'file-group-title'), link);
-  if (state.chat) {
+  if (state.project) {
     const attach = element('button', '附到消息', 'text-button');
     attach.type = 'button';
     attach.addEventListener('click', () => {
@@ -458,13 +474,13 @@ function viewUpload(item) {
 async function uploadFiles(input, attach) {
   const selected = [...input.files];
   input.value = '';
-  const { project, chat } = state;
-  if (!selected.length || !project || state.uploading || (attach && !chat)) return;
+  const { project, user } = state;
+  if (!selected.length || !project || state.uploadsInProgress.has(project.id)) return;
   if (attach && state.attachments.length + selected.length > 6) {
     return showChatError(new Error('每条消息最多附上 6 个资料。'));
   }
   const feedback = byId('upload-status');
-  state.uploading = true;
+  state.uploadsInProgress.add(project.id);
   feedback.textContent = '正在上传…';
   feedback.hidden = false;
   byId('chat-error').textContent = '';
@@ -472,12 +488,12 @@ async function uploadFiles(input, attach) {
   let uploaded = 0;
   const errors = [];
   for (const file of selected) {
-    if (!state.user) break;
+    if (state.user !== user) break;
     try {
       const query = new URLSearchParams({ name: file.name });
       const item = await api('/projects/' + project.id + '/uploads?' + query, file, true);
       uploaded++;
-      if (attach && state.chat === chat && state.attachments.length < 6) {
+      if (attach && state.project === project && state.attachments.length < 6) {
         state.attachments.push(item);
         renderAttachments();
       }
@@ -485,10 +501,10 @@ async function uploadFiles(input, attach) {
       errors.push(file.name + ' · ' + error.message);
     }
   }
-  state.uploading = false;
+  state.uploadsInProgress.delete(project.id);
   if (state.project === project) {
     feedback.textContent = [`已上传 ${uploaded} 个资料`, ...errors].join('。');
-    if (attach && errors.length && state.chat === chat) showChatError(new Error(errors.join('。')));
+    if (attach && errors.length) showChatError(new Error(errors.join('。')));
     if (!filePanel.hidden && !state.filePath) await listFiles('');
   }
   renderConversation();
@@ -514,7 +530,7 @@ byId('logout').addEventListener('click', async () => {
 });
 byId('new-project').addEventListener('click', newProject);
 byId('preview-project').addEventListener('click', () => {
-  if (!state.project || state.previewBusy) return;
+  if (!state.project || state.previewsInProgress.has(state.project.id)) return;
   state.preview = null;
   previewForm.reset();
   previewDialog.showModal();
@@ -522,18 +538,36 @@ byId('preview-project').addEventListener('click', () => {
 });
 byId('close-preview').addEventListener('click', () => previewDialog.close());
 byId('stop-preview').addEventListener('click', () => {
-  if (state.project && !state.previewBusy) void updatePreview(state.project, '/stop', {});
+  if (state.project && !state.previewsInProgress.has(state.project.id)) void updatePreview(state.project, '/stop', {});
 });
 previewForm.elements.mode.addEventListener('change', renderPreview);
 previewForm.addEventListener('submit', event => {
   event.preventDefault();
-  if (!state.project || state.previewBusy) return;
+  if (!state.project || state.previewsInProgress.has(state.project.id)) return;
   const { mode, command, directory } = previewForm.elements;
   const settings = mode.value === 'command' ? { command: command.value } : { directory: directory.value };
   void updatePreview(state.project, '', settings);
 });
-byId('new-chat').addEventListener('click', newChat);
-byId('empty-action').addEventListener('click', () => state.project ? newChat() : newProject());
+byId('open-settings').addEventListener('click', openSettings);
+byId('close-settings').addEventListener('click', () => settingsDialog.close());
+settingsForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const user = state.user;
+  if (!user) return;
+  const submit = settingsForm.querySelector('button[type=submit]');
+  submit.disabled = true;
+  byId('settings-error').textContent = '';
+  try {
+    const { defaultAgent } = await api('/settings', { agent: settingsForm.elements.agent.value });
+    if (state.user !== user) return;
+    state.defaultAgent = defaultAgent;
+    settingsDialog.close();
+    renderConversation();
+  } catch (error) {
+    if (state.user === user) byId('settings-error').textContent = error.message;
+  } finally { submit.disabled = false; }
+});
+byId('empty-action').addEventListener('click', newProject);
 byId('cancel-project').addEventListener('click', () => projectDialog.close());
 projectForm.addEventListener('submit', async event => {
   event.preventDefault();
@@ -544,7 +578,7 @@ projectForm.addEventListener('submit', async event => {
     const project = await api('/projects', { name: projectForm.elements.name.value });
     projectDialog.close();
     await loadProjects();
-    await chooseProject(state.projects.find(candidate => candidate.id === project.id) || project);
+    chooseProject(state.projects.find(candidate => candidate.id === project.id) || project);
   } catch (error) {
     if (projectDialog.open) byId('project-error').textContent = error.message;
     else showChatError(error);
@@ -558,38 +592,35 @@ message.addEventListener('keydown', event => {
 });
 composer.addEventListener('submit', async event => {
   event.preventDefault();
-  const chat = state.chat;
-  if (!chat || byId('send').disabled) return;
+  const project = state.project;
+  if (!project || byId('send').disabled) return;
   state.sending = true;
   renderConversation();
   byId('chat-error').textContent = '';
   const text = message.value.trim();
   const attachments = state.attachments;
   try {
-    await api('/chats/' + chat.id + '/turn', { text, plan: byId('plan').checked, attachments: attachments.map(item => item.id) });
-    if (state.chat !== chat) return;
+    await api('/projects/' + project.id + '/turn', { text, plan: byId('plan').checked, attachments: attachments.map(item => item.id) });
+    if (state.project !== project) return;
     message.value = '';
     state.attachments = [];
     renderAttachments();
-    if (chat.title === '新会话') {
-      chat.title = Array.from(text || attachments[0].name).slice(0, 35).join('');
-      renderLists();
-    }
   } catch (error) {
-    if (state.chat === chat) showChatError(error);
+    if (state.project === project) showChatError(error);
   } finally {
-    if (state.chat === chat) {
+    if (state.project === project) {
       state.sending = false;
       renderConversation();
     }
   }
 });
 byId('stop').addEventListener('click', async () => {
-  if (!state.chat) return;
+  const project = state.project;
+  if (!project) return;
   const button = byId('stop');
   button.disabled = true;
-  try { await api('/chats/' + state.chat.id + '/stop', {}); }
-  catch (error) { showChatError(error); }
+  try { await api('/projects/' + project.id + '/stop', {}); }
+  catch (error) { if (state.project === project) showChatError(error); }
   finally { button.disabled = false; }
 });
 byId('files-toggle').addEventListener('click', () => {
