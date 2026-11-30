@@ -5,6 +5,7 @@
   "engines": { "node": ">=24" },
   "scripts": {
     "start": "node src/server.js",
-    "start:lan": "node src/server.js --lan"
+    "start:lan": "node src/server.js",
+    "start:local": "node src/server.js --local"
   }
 }

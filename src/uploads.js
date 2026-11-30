@@ -81,7 +81,7 @@ export async function createUpload(req, project, name) {
     const uploads = join(directory, uploadFolder);
     try { mkdirSync(uploads, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
     if (!lstatSync(uploads).isDirectory() || realpathSync(uploads) !== uploads) {
-      throw new HttpError(409, '项目资料目录无效，请在 Mac 上检查。');
+      throw new HttpError(409, '项目资料目录无效，请在宿主机上检查。');
     }
     const id = randomUUID();
     const slot = join(uploads, id);

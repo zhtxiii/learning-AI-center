@@ -1,21 +1,23 @@
 # Codex 工作台
 
-在一台 Mac 上运行的多用户 Codex 网页工作台。用户自助注册，在各自的项目里使用 Codex、上传资料和预览网站。所有网页账户共用宿主 Mac 上的 Codex 登录和模型用量。
+在一台 Linux 或 macOS 主机上运行的多用户 Codex 网页工作台。用户自助注册，在各自的项目里使用 Codex、上传资料和预览网站。所有网页账户共用宿主机 上的 Codex 登录和模型用量。
 
 [第一版需求](prompt.txt)
 
 ## 启动工作台
 
-需要 macOS、Node.js 24 或更高版本，以及已安装的 Codex CLI。本项目已用 Codex CLI 0.171.0 验证。局域网模式还需要终端能找到 `openssl`。
+需要 Linux 或 macOS、Node.js 24 或更高版本，以及支持命名权限配置的 Codex CLI（已用 0.171.0 系列验证）。局域网模式需要 `openssl`。Linux 自动检测局域网网卡需要 `ip`（iproute2），项目预览需要 `bubblewrap`（`bwrap`）和可用的用户命名空间。
 
 在项目目录执行 `codex login status` 检查登录。工作台需要可读取的 Codex 登录文件，默认位于 `~/.codex/auth.json`，也可从 `CODEX_HOME` 指定的目录读取。
 
 | 访问方式 | 启动命令 | 浏览器入口 |
 | --- | --- | --- |
-| 宿主 Mac | `npm start` | [http://127.0.0.1:8765](http://127.0.0.1:8765) |
-| 同一局域网的设备 | `npm run start:lan` | 终端显示的 `https://<Mac 的局域网地址>:8765`。本机入口也可用。 |
+| 局域网（默认） | `npm start` | 终端显示的 `https://<宿主机的局域网地址>:8765`。本机入口也可用。 |
+| 仅宿主机 | `npm run start:local` | [http://127.0.0.1:8765](http://127.0.0.1:8765) |
 
-局域网设备首次访问时，从宿主 Mac 复制终端显示的公开证书 `ca.crt`，并在客户端设为受信任。默认路径是 `.workbench-data/tls/ca/ca.crt`。工作台和项目预览使用同一个证书颁发机构。私钥 `ca.key` 保存在宿主机。 [macOS 证书信任说明](https://support.apple.com/guide/keychain-access/kyca11871/mac)
+局域网设备首次访问时，从宿主机 复制终端显示的公开证书 `ca.crt`，并在客户端设为受信任。默认路径是 `.workbench-data/tls/ca/ca.crt`。工作台和项目预览使用同一个证书颁发机构。私钥 `ca.key` 保存在宿主机。 [macOS 证书信任说明](https://support.apple.com/guide/keychain-access/kyca11871/mac)
+
+如果 Linux 主机启用了入站防火墙，从实际局域网网段放行工作台 TCP 端口 `8765`。使用预览时，同样放行 TCP 端口 `49152–49215`，或所配置的预览端口范围。切换网卡或 DHCP 分配新地址后，重启工作台以更新监听地址和证书。客户端重新打开启动日志中显示的地址即可。
 
 ## 项目、对话与附件
 
@@ -43,25 +45,25 @@ PNG、JPEG、WebP 图片可以预览并作为视觉输入发给 Codex。其他�
 | Node Web 服务 | 选择「启动 Web 服务」，填写 `npm run dev` 等前台命令。项目需已具备运行所需依赖，预览支持一个 HTTP 监听器。 |
 | 支持 Unix Socket 的其他服务 | 在启动命令中使用工作台提供的 `$WORKBENCH_PREVIEW_SOCKET`。例如 `uvicorn app:app --uds "$WORKBENCH_PREVIEW_SOCKET"`。 |
 
-局域网模式给每个运行中的项目预览分配独立的 HTTPS 端口，默认范围为 `49152–49215`。从远程设备打开预览时，请用工作台生成的完整链接，客户端需要能连接到该端口。仅本机模式下的预览链接只在宿主 Mac 上使用。
+局域网模式给每个运行中的项目预览分配独立的 HTTPS 端口，默认范围为 `49152–49215`。从远程设备打开预览时，请用工作台生成的完整链接，客户端需要能连接到该端口。仅本机模式下的预览链接只在宿主机 上使用。
 
 预览进程独立于 Codex 对话，关闭会话后仍会运行。点击「停止预览」或关闭工作台会结束进程。工作台重启后需要重新启动预览。
 
 ## 局域网域名与端口
 
-如果局域网 DNS 中已有指向这台 Mac 的域名，可用下面的命令启动。将示例域名换成你的域名。
+如果局域网 DNS 中已有指向这台宿主机 的域名，可用下面的命令启动。将示例域名换成你的域名。
 
 ```bash
-WORKBENCH_LAN_HOSTNAME=codex.example.com npm run start:lan
+WORKBENCH_LAN_HOSTNAME=codex.example.com npm start
 ```
 
-生成的证书包含 Mac 的局域网 IP 和配置的域名。通过域名打开工作台时，预览链接也会使用该域名。若使用端口映射或反向代理，客户端必须能经过同一入口访问分配给预览的端口。工作台和项目预览使用各自的端口。
+生成的证书包含 宿主机的局域网 IP 和配置的域名。通过域名打开工作台时，预览链接也会使用该域名。若使用端口映射或反向代理，客户端必须能经过同一入口访问分配给预览的端口。工作台和项目预览使用各自的端口。
 
 | 环境变量 | 用途 | 默认值 |
 | --- | --- | --- |
 | `PORT` | 工作台端口 | `8765` |
-| `WORKBENCH_LAN_ADDRESS` | 选择 Mac 上已启用的局域网 IPv4 地址 | 默认路由接口的私有 IPv4 地址 |
-| `WORKBENCH_LAN_HOSTNAME` | 已解析到 Mac 的局域网域名，填写纯域名 | 使用局域网 IP |
+| `WORKBENCH_LAN_ADDRESS` | 选择 宿主机上已启用的局域网 IPv4 地址 | 默认路由接口的私有 IPv4 地址 |
+| `WORKBENCH_LAN_HOSTNAME` | 已解析到 宿主机的局域网域名，填写纯域名 | 使用局域网 IP |
 | `WORKBENCH_PREVIEW_PORTS` | 局域网预览端口范围，格式为 `起始端口-结束端口` | `49152-49215` |
 | `WORKBENCH_DATA_DIR` | 数据目录 | 本仓库下的 `.workbench-data/` |
 | `WORKBENCH_CODEX` | 工作台调用的 Codex 可执行文件 | `codex` |
@@ -75,4 +77,4 @@ WORKBENCH_LAN_HOSTNAME=codex.example.com npm run start:lan
 | `.workbench-data/codex/` | 工作台专用的 Codex 运行数据、对话状态和导入的凭据 |
 | `.workbench-data/tls/ca/` | 局域网公开证书和对应的私钥 |
 
-工作台按账户和项目检查资源归属。每个项目同一时间可运行一轮 Codex 对话。命令和预览进程使用 macOS 文件沙盒，项目内的上传资料对 Codex 命令为只读，项目命令的直接网络访问和权限提升关闭。工作台在沙盒外管理预览的 HTTPS 端口。
+工作台按账户和项目检查资源归属。每个项目同一时间可运行一轮 Codex 对话。Codex 命令使用平台的 Codex 文件沙盒，Linux 预览进程使用 Bubblewrap 的文件与网络隔离。项目内的上传资料对 Codex 命令为只读，项目命令的直接网络访问和权限提升关闭。工作台在沙盒外管理预览的 HTTPS 端口。

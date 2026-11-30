@@ -5,7 +5,7 @@ import { sandboxCommand } from './codex.js';
 
 const run = promisify(execFile);
 const preview = `
-import { constants, closeSync, fstatSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
+import { constants, closeSync, fstatSync, lstatSync, openSync, readdirSync, readSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
 const [root, relative, mode] = process.argv.slice(1);
@@ -44,8 +44,11 @@ function readProject() {
     closeSync(fd);
   }
 }
-try { console.log(JSON.stringify(readProject())); }
-catch { console.log(JSON.stringify({ error: 'missing' })); }
+let result;
+try { result = readProject(); }
+catch { result = { error: 'missing' }; }
+// Codex's Linux sandbox can restrict the fd inspection used by Node streams.
+writeSync(1, JSON.stringify(result));
 `;
 
 export async function projectFiles(directory, relative, mode) {

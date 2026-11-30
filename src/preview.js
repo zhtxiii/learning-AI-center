@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { lstatSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { connect } from 'node:net';
@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { sandboxCommand } from './codex.js';
-import { HttpError, projectPath } from './store.js';
+import { HttpError, projectPath, uploadFolder } from './store.js';
 
 const shim = fileURLToPath(new URL('./preview-listen.cjs', import.meta.url));
 const staticServer = fileURLToPath(new URL('./preview-static.js', import.meta.url));
@@ -184,6 +184,41 @@ async function listenPreview(run, [from, to]) {
   throw new Error('没有可用的预览端口，请先停止其他预览或检查端口范围。');
 }
 
+function linuxPreview(cwd, scratch, command, directory, environment) {
+  // A private network namespace still permits the gateway to reach the
+  // filesystem Unix socket. The worker only sees the project and its runtime.
+  const uploads = join(cwd, uploadFolder);
+  const args = [
+    '--unshare-all', '--die-with-parent', '--new-session',
+    '--ro-bind', '/usr/bin', '/usr/bin', '--ro-bind', '/usr/lib', '/usr/lib',
+    '--ro-bind-try', '/usr/lib64', '/usr/lib64',
+    '--ro-bind-try', '/lib', '/lib', '--ro-bind-try', '/lib64', '/lib64',
+    '--ro-bind-try', '/usr/share/nodejs', '/usr/share/nodejs',
+    '--ro-bind-try', '/etc/ld.so.cache', '/etc/ld.so.cache',
+    '--symlink', 'usr/bin', '/bin', '--dev', '/dev', '--proc', '/proc',
+    '--tmpfs', '/tmp', '--bind', scratch, scratch, '--bind', cwd, '/workspace',
+    '--ro-bind', process.execPath, '/opt/workbench/bin/node',
+    '--ro-bind', shim, '/opt/workbench/preview-listen.cjs',
+    '--ro-bind', staticServer, '/opt/workbench/preview-static.mjs'
+  ];
+  if (lstatSync(uploads, { throwIfNoEntry: false })?.isDirectory()) {
+    args.push('--ro-bind', uploads, '/workspace/' + uploadFolder);
+  }
+  for (const folder of ['.codex', '.agents']) {
+    if (lstatSync(join(cwd, folder), { throwIfNoEntry: false })?.isDirectory()) {
+      args.push('--tmpfs', '/workspace/' + folder, '--remount-ro', '/workspace/' + folder);
+    }
+  }
+  args.push('--chdir', '/workspace', '--', ...(command
+    ? ['/bin/sh', '-c', command]
+    : ['/opt/workbench/bin/node', '/opt/workbench/preview-static.mjs', directory]));
+  return {
+    executable: 'bwrap', args,
+    env: { ...environment, NODE_OPTIONS: '--require=/opt/workbench/preview-listen.cjs',
+      HOME: '/workspace', PATH: '/opt/workbench/bin:/usr/bin:/bin', LANG: 'C.UTF-8' }
+  };
+}
+
 export async function startPreview(project, { command = '', directory = '' }, lan, hostname) {
   if (active.has(project.id)) return previewStatus(project.id, hostname);
   if (typeof command !== 'string' || command.length > 1500 || command.includes('\0') ||
@@ -194,16 +229,18 @@ export async function startPreview(project, { command = '', directory = '' }, la
   if (active.size >= 12) throw new HttpError(429, '当前预览较多，请先停止一个预览。');
   const ports = previewPorts(lan);
   const cwd = projectPath(project);
-  const scratch = mkdtempSync('/private/tmp/workbench-preview-');
+  const linux = process.platform === 'linux';
+  const scratch = mkdtempSync(join(linux ? '/tmp' : '/private/tmp', 'workbench-preview-'));
   const socket = join(scratch, 'app.sock');
-  const nodeOptions = '--require=' + JSON.stringify(shim);
-  const launch = sandboxCommand(cwd,
-    command.trim() ? ['/bin/sh', '-c', command] : [process.execPath, staticServer, directory.trim()], {
-      socket, writable: [scratch], readable: [shim, staticServer],
-      environment: {
-        WORKBENCH_PREVIEW_SOCKET: socket, NODE_OPTIONS: nodeOptions, PORT: '3000', HOST: '127.0.0.1',
-        ...(lan?.hostname ? { __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: lan.hostname } : {})
-      }
+  const environment = {
+    WORKBENCH_PREVIEW_SOCKET: socket, NODE_OPTIONS: '--require=' + JSON.stringify(shim),
+    PORT: '3000', HOST: '127.0.0.1',
+    ...(lan?.hostname ? { __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: lan.hostname } : {})
+  };
+  const launch = linux
+    ? linuxPreview(cwd, scratch, command.trim(), directory.trim(), environment)
+    : sandboxCommand(cwd, command.trim() ? ['/bin/sh', '-c', command] : [process.execPath, staticServer, directory.trim()], {
+      socket, writable: [scratch], readable: [shim, staticServer], environment
     });
   const worker = spawn(launch.executable, launch.args, { cwd, env: launch.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const tag = randomBytes(8).toString('hex');

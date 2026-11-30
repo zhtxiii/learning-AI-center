@@ -2,19 +2,23 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
-import { chmodSync, copyFileSync, existsSync, renameSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
+import { chmodSync, copyFileSync, existsSync, lstatSync, renameSync, statSync } from 'node:fs';
 import { codexHome, db, HttpError, projectPath, root, uploadFolder } from './store.js';
 
 const executable = process.env.WORKBENCH_CODEX || 'codex';
-const path = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
+const linux = process.platform === 'linux';
+const path = linux
+  ? [dirname(process.execPath), '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'].join(':')
+  : '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
+const launchPath = linux ? process.env.PATH || path : path;
 const disabled = [
   'apps', 'plugins', 'remote_plugin', 'hooks', 'browser_use', 'browser_use_external',
   'in_app_browser', 'computer_use', 'in_app_local_automation', 'shell_snapshot',
   'skill_mcp_dependency_install', 'multi_agent', 'multi_agent_v2'
 ];
 const profile = 'workbench-project';
-const runtimeReads = [
+const runtimeReads = linux ? ['/usr/bin', '/usr/lib', '/etc/ld.so.cache', '/usr/share', process.execPath] : [
   '/opt/homebrew/bin', '/opt/homebrew/Cellar', '/opt/homebrew/opt',
   '/opt/homebrew/lib/node_modules/@openai/codex', '/usr/local/bin', '/usr/local/Cellar',
   '/usr/local/opt', '/usr/local/lib/node_modules/@openai/codex', process.execPath
@@ -41,16 +45,18 @@ function prepareAuth() {
 }
 
 function settings(directory, { readable = [], writable = [], environment = {} } = {}) {
+  const protectedDirectories = ['.codex', '.agents'].map(name => join(directory, name))
+    // Linux Codex already mounts missing protected directories read-only.
+    .filter(path => !linux || lstatSync(path, { throwIfNoEntry: false }));
   const filesystem = {
     ':minimal': 'read',
     ...Object.fromEntries(runtimeReads.map(path => [path, 'read'])),
-    '/private/tmp': 'deny',
+    ...(linux ? {} : { '/private/tmp': 'deny' }),
     [directory]: 'write',
     ...Object.fromEntries(readable.map(path => [path, 'read'])),
     ...Object.fromEntries(writable.map(path => [path, 'write'])),
     [join(directory, uploadFolder)]: 'read',
-    [join(directory, '.codex')]: 'deny',
-    [join(directory, '.agents')]: 'deny',
+    ...Object.fromEntries(protectedDirectories.map(path => [path, 'deny'])),
     [codexHome]: 'deny',
     [join(root, 'tls')]: 'deny'
   };
@@ -82,12 +88,12 @@ function settings(directory, { readable = [], writable = [], environment = {} } 
 export function sandboxCommand(directory, command, options = {}) {
   const socket = options.socket ? ['--allow-unix-socket', options.socket] : [];
   const args = ['sandbox', '-C', directory, '-P', profile, ...settings(directory, options).flatMap(setting => ['-c', setting]), ...socket, '--', ...command];
-  return { executable, args, env: { HOME: homedir(), CODEX_HOME: codexHome, PATH: path, LANG: 'en_US.UTF-8' } };
+  return { executable, args, env: { HOME: homedir(), CODEX_HOME: codexHome, PATH: launchPath, LANG: 'en_US.UTF-8' } };
 }
 
 export class CodexProcess {
   constructor(directory, onEvent, onExit) {
-    if (process.platform !== 'darwin' || !isAbsolute(directory)) throw new Error('Codex 项目隔离需要本机 macOS。');
+    if (!isAbsolute(directory)) throw new Error('Codex 项目目录必须为绝对路径。');
     prepareAuth();
     this.directory = directory;
     this.sequence = 0;
@@ -95,7 +101,7 @@ export class CodexProcess {
     this.closed = false;
     this.child = spawn(executable, ['app-server', '--listen', 'stdio://', ...settings(directory).flatMap(setting => ['-c', setting])], {
       cwd: directory,
-      env: { HOME: homedir(), CODEX_HOME: codexHome, PATH: path, SHELL: '/bin/sh', LANG: 'en_US.UTF-8', ...proxySettings },
+      env: { HOME: homedir(), CODEX_HOME: codexHome, PATH: launchPath, SHELL: '/bin/sh', LANG: 'en_US.UTF-8', ...proxySettings },
       stdio: ['pipe', 'pipe', 'pipe']
     });
     if (process.env.WORKBENCH_DEBUG === '1') this.child.stderr.pipe(process.stderr, { end: false });

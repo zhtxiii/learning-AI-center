@@ -10,10 +10,10 @@ import { prepareLan } from './lan.js';
 import { createUpload, getUpload, listUploads, turnUploads } from './uploads.js';
 import { previewStatus, shutdownPreviews, startPreview, stopPreview } from './preview.js';
 
-if (process.platform !== 'darwin') throw new Error('本服务需要 macOS 和本机 Codex。');
+if (!['darwin', 'linux'].includes(process.platform)) throw new Error('本服务支持 Linux 和 macOS。');
 const port = Number(process.env.PORT || 8765);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT 无效。');
-const lan = process.argv.includes('--lan') ? prepareLan() : null;
+const lan = process.argv.includes('--local') ? null : prepareLan();
 const localHosts = new Set(['127.0.0.1', 'localhost'].flatMap(address =>
   port === 80 ? [address, `${address}:${port}`] : [`${address}:${port}`]
 ));
