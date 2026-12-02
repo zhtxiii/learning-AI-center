@@ -427,6 +427,12 @@ export async function stopTurn(chatId) {
   }
 }
 
+export function cancelProjectTurn(projectId) {
+  for (const run of runs.values()) {
+    if (run.projectId === projectId) finish(run, '项目操作已停止本轮任务。');
+  }
+}
+
 export function shutdownTurns() {
   for (const run of runs.values()) finish(run, '本机服务已关闭，本轮已中断。');
 }

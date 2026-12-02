@@ -6,9 +6,12 @@ const message = byId('message');
 const timeline = byId('timeline');
 const messages = byId('messages');
 const questions = byId('questions');
-const settingsDialog = byId('settings-dialog');
-const settingsForm = byId('settings-form');
+const accountDialog = byId('account-dialog');
+const accountForm = byId('account-form');
+const manageDialog = byId('project-manage-dialog');
+const manageForm = byId('project-manage-form');
 const projectDialog = byId('project-dialog');
+const qrDialog = byId('qr-dialog');
 const previewDialog = byId('preview-dialog');
 const previewForm = byId('preview-form');
 const filePanel = byId('files');
@@ -74,7 +77,8 @@ function showAuth() {
   state.project = null;
   state.sending = false;
   resetFiles();
-  if (settingsDialog.open) settingsDialog.close();
+  if (accountDialog.open) accountDialog.close();
+  if (manageDialog.open) manageDialog.close();
   if (projectDialog.open) projectDialog.close();
   if (previewDialog.open) previewDialog.close();
   byId('workbench').hidden = true;
@@ -85,6 +89,7 @@ function showAuth() {
 }
 
 async function openWorkspace(user) {
+  if (user.role === 'admin') { location.replace('/admin'); return; }
   state.user = user;
   byId('username').textContent = user.name;
   byId('avatar').textContent = user.name[0].toUpperCase();
@@ -99,9 +104,6 @@ async function openWorkspace(user) {
   settingsStream.onmessage = ({ data }) => {
     if (state.settingsStream !== settingsStream) return;
     state.defaultAgent = JSON.parse(data).agent;
-    if (settingsDialog.open && !settingsForm.querySelector('button[type=submit]').disabled) {
-      settingsForm.elements.agent.value = state.defaultAgent;
-    }
     renderConversation();
   };
   const last = localStorage.getItem('project:' + user.name);
@@ -120,12 +122,12 @@ async function loadProjects() {
 
 function renderLists() {
   byId('projects').replaceChildren(...(state.projects.length
-    ? state.projects.map(project => navItem(project.name, project.id === state.project?.id, () => {
+    ? state.projects.map(project => navItem(project.name + (project.disabledReason ? ' · 已禁用' : ''), project.id === state.project?.id, () => {
       if (project !== state.project) chooseProject(project);
     }))
     : [element('p', '暂无项目', 'nav-hint')]));
-  byId('files-toggle').disabled = !state.project;
-  byId('preview-project').disabled = !state.project;
+  const accessible = state.project && !state.project.disabledReason;
+  for (const id of ['files-toggle', 'preview-project', 'manage-project']) byId(id).disabled = !accessible;
   byId('project-name').textContent = state.project?.name || '工作区';
 }
 
@@ -153,10 +155,12 @@ function chooseProject(project) {
   resetFiles();
   state.preview = null;
   if (previewDialog.open) previewDialog.close();
+  if (manageDialog.open) manageDialog.close();
   resetConversation();
   renderLists();
   if (!project) return;
   localStorage.setItem('project:' + user.name, project.id);
+  if (project.disabledReason) return;
   const stream = new EventSource('/api/projects/' + project.id + '/events');
   state.stream = stream;
   stream.onmessage = event => {
@@ -164,12 +168,31 @@ function chooseProject(project) {
     state.snapshot = JSON.parse(event.data);
     renderConversation();
   };
+  stream.addEventListener('project', event => {
+    if (state.stream !== stream) return;
+    const updated = JSON.parse(event.data);
+    if (!updated.deleted && !updated.disabledReason) {
+      Object.assign(project, updated);
+      renderLists();
+      return;
+    }
+    state.projects = updated.deleted ? state.projects.filter(item => item.id !== project.id)
+      : state.projects.map(item => item.id === project.id ? updated : item);
+    chooseProject(updated.deleted ? null : updated);
+  });
   stream.onerror = async () => {
     if (state.stream !== stream) return;
     renderConversation();
     try {
       const { user } = await api('/me');
-      if (!user && state.stream === stream) showAuth();
+      if (state.stream !== stream) return;
+      if (!user) showAuth();
+      else if (state.project === project) {
+        await loadProjects();
+        if (state.stream !== stream) return;
+        const updated = state.projects.find(item => item.id === project.id);
+        if (!updated || updated.disabledReason) chooseProject(updated);
+      }
     } catch (error) { if (state.stream === stream) showChatError(error); }
   };
 }
@@ -185,9 +208,12 @@ function renderConversation() {
   const entries = snapshot?.messages || [];
   const hasProject = Boolean(state.project);
   const uploading = state.uploadsInProgress.has(state.project?.id);
-  const showEmpty = !entries.length && !snapshot?.draft;
+  const blocked = Boolean(state.project?.disabledReason);
+  byId('project-disabled').hidden = !blocked;
+  byId('project-disabled-reason').textContent = blocked ? '原因：' + state.project.disabledReason : '';
+  const showEmpty = !blocked && !entries.length && !snapshot?.draft;
   byId('empty').hidden = !showEmpty;
-  composer.hidden = !hasProject;
+  composer.hidden = !hasProject || blocked;
   byId('empty-title').textContent = hasProject ? '开始这个项目' : '创建第一个项目';
   const agent = chatAgent();
   byId('chat-agent').textContent = hasProject ? agent.label : '';
@@ -206,7 +232,7 @@ function renderConversation() {
 
   renderQuestions(snapshot?.questions || []);
   const connected = state.stream?.readyState === EventSource.OPEN;
-  byId('send').disabled = !agent.available || !connected || !snapshot || snapshot.active || state.sending || uploading || (!message.value.trim() && !state.attachments.length);
+  byId('send').disabled = blocked || !agent.available || !connected || !snapshot || snapshot.active || state.sending || uploading || (!message.value.trim() && !state.attachments.length);
   byId('attach-files').disabled = !agent.available || uploading || state.sending;
   message.disabled = !agent.available;
   byId('plan').disabled = !agent.available;
@@ -331,6 +357,8 @@ function renderPreview() {
   open.hidden = !running;
   if (running) open.href = state.preview.url;
   else open.removeAttribute('href');
+  byId('preview-share').hidden = !running || !state.preview.shareable;
+  byId('preview-address').value = running && state.preview.shareable ? state.preview.url : '';
   byId('preview-status').textContent = busy ? '正在处理…' : running
     ? `预览正在运行，端口 ${state.preview.port}。` : started ? '预览正在启动。' : '';
 }
@@ -348,19 +376,6 @@ async function updatePreview(project, action = '', options) {
     state.previewsInProgress.delete(project.id);
     if (state.project?.id === project.id) renderPreview();
   }
-}
-
-function openSettings() {
-  const select = settingsForm.elements.agent;
-  select.replaceChildren(...state.agents.map(agent => {
-    const option = element('option', agent.label + (agent.available ? '' : '（' + agent.reason + '）'));
-    option.value = agent.id;
-    option.disabled = !agent.available;
-    return option;
-  }));
-  select.value = state.defaultAgent;
-  byId('settings-error').textContent = '';
-  settingsDialog.showModal();
 }
 
 function resetFiles() {
@@ -533,6 +548,7 @@ byId('preview-project').addEventListener('click', () => {
   if (!state.project || state.previewsInProgress.has(state.project.id)) return;
   state.preview = null;
   previewForm.reset();
+  byId('preview-copy-status').textContent = '';
   previewDialog.showModal();
   void updatePreview(state.project);
 });
@@ -548,24 +564,90 @@ previewForm.addEventListener('submit', event => {
   const settings = mode.value === 'command' ? { command: command.value } : { directory: directory.value };
   void updatePreview(state.project, '', settings);
 });
-byId('open-settings').addEventListener('click', openSettings);
-byId('close-settings').addEventListener('click', () => settingsDialog.close());
-settingsForm.addEventListener('submit', async event => {
-  event.preventDefault();
-  const user = state.user;
-  if (!user) return;
-  const submit = settingsForm.querySelector('button[type=submit]');
-  submit.disabled = true;
-  byId('settings-error').textContent = '';
+byId('copy-preview').addEventListener('click', async () => {
+  const input = byId('preview-address');
+  input.focus();
+  input.select();
+  let copied = false;
   try {
-    const { defaultAgent } = await api('/settings', { agent: settingsForm.elements.agent.value });
-    if (state.user !== user) return;
-    state.defaultAgent = defaultAgent;
-    settingsDialog.close();
-    renderConversation();
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(input.value);
+      copied = true;
+    } else {
+      copied = document.execCommand('copy');
+    }
+  } catch {}
+  byId('preview-copy-status').textContent = copied ? '链接已复制。' : '已选中链接，可手动复制。';
+});
+for (const id of ['login-qr-auth', 'login-qr-workbench']) {
+  byId(id).addEventListener('click', () => {
+    byId('login-qr-image').src = '/login-qr.png';
+    qrDialog.showModal();
+  });
+}
+byId('close-qr').addEventListener('click', () => qrDialog.close());
+byId('open-account').addEventListener('click', () => {
+  accountForm.reset();
+  byId('account-error').textContent = '';
+  accountDialog.showModal();
+});
+byId('close-account').addEventListener('click', () => accountDialog.close());
+accountForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = accountForm.querySelector('button[type=submit]');
+  button.disabled = true;
+  byId('account-error').textContent = '';
+  try {
+    await api('/account/delete', { password: accountForm.elements.password.value, confirm: accountForm.elements.confirm.checked });
+    accountForm.reset();
+    showAuth();
+    byId('auth-error').textContent = '账号已注销。';
   } catch (error) {
-    if (state.user === user) byId('settings-error').textContent = error.message;
-  } finally { submit.disabled = false; }
+    byId('account-error').textContent = error.message;
+  } finally { button.disabled = false; }
+});
+byId('manage-project').addEventListener('click', () => {
+  const project = state.project;
+  if (!project || project.disabledReason) return;
+  manageForm.elements.name.value = project.name;
+  byId('download-project').href = '/api/projects/' + project.id + '/zip';
+  byId('project-manage-error').textContent = '';
+  manageDialog.showModal();
+});
+byId('close-project-manage').addEventListener('click', () => manageDialog.close());
+manageForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const project = state.project;
+  if (!project) return;
+  const button = manageForm.querySelector('button[type=submit]');
+  button.disabled = true;
+  try {
+    const updated = await api('/projects/' + project.id + '/rename', { name: manageForm.elements.name.value });
+    if (state.project === project) {
+      Object.assign(project, updated);
+      renderLists();
+      manageDialog.close();
+    }
+  } catch (error) {
+    byId('project-manage-error').textContent = error.message;
+  } finally { button.disabled = false; }
+});
+byId('delete-project').addEventListener('click', async () => {
+  const project = state.project;
+  if (!project || !window.confirm('删除「' + project.name + '」的全部项目文件和消息？')) return;
+  try {
+    await api('/projects/' + project.id + '/delete', { confirm: true });
+    state.projects = state.projects.filter(item => item.id !== project.id);
+    if (state.project === project || !state.project) chooseProject(state.projects[0]);
+    else renderLists();
+  } catch (error) { byId('project-manage-error').textContent = error.message; }
+});
+byId('refresh-project-status').addEventListener('click', async () => {
+  const project = state.project;
+  try {
+    await loadProjects();
+    if (state.project === project) chooseProject(state.projects.find(item => item.id === project.id));
+  } catch (error) { showChatError(error); }
 });
 byId('empty-action').addEventListener('click', newProject);
 byId('cancel-project').addEventListener('click', () => projectDialog.close());
@@ -637,7 +719,13 @@ byId('chat-file-input').addEventListener('change', event => uploadFiles(event.ta
 byId('project-file-input').addEventListener('change', event => uploadFiles(event.target, false));
 
 try {
-  const { user } = await api('/me');
+  const { user, lanUrl } = await api('/me');
+  for (const id of ['login-qr-auth', 'login-qr-workbench']) byId(id).hidden = !lanUrl;
+  if (lanUrl) {
+    const address = byId('login-qr-address');
+    address.href = lanUrl;
+    address.textContent = lanUrl;
+  }
   if (user) await openWorkspace(user);
 } catch (error) {
   (state.user ? byId('chat-error') : byId('auth-error')).textContent = error.message;

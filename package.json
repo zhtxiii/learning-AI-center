@@ -2,10 +2,17 @@
   "name": "learning-ai-center",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "start": "node src/server.js",
     "start:lan": "node src/server.js",
-    "start:local": "node src/server.js --local"
+    "start:local": "node src/server.js --local",
+    "setup:admin": "node src/setup-admin.js"
+  },
+  "dependencies": {
+    "qrcode": "1.5.4",
+    "yazl": "3.3.1"
   }
 }

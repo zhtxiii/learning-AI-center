@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { constants, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { db, HttpError, projectPath, uploadFolder } from './store.js';
+import { db, enabledProject, HttpError, projectPath, uploadFolder } from './store.js';
 
 const mib = 1024 * 1024;
 const maxFile = 25 * mib;
@@ -73,6 +73,7 @@ export async function createUpload(req, project, name) {
       if (size > maxFile) throw new HttpError(413, '单个资料最多 25 MB。');
       chunks.push(chunk);
     }
+    enabledProject(project.id);
     if (!size) throw new HttpError(400, '无法上传空文件。');
     if (total.get(project.id).bytes + size > maxProject) throw new HttpError(413, '这个项目的资料已超过 512 MB。');
     const bytes = Buffer.concat(chunks, size);

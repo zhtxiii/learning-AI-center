@@ -23,21 +23,23 @@
         <p class="error" id="auth-error" role="alert"></p>
         <button class="primary wide" id="auth-submit" type="submit">登录</button>
       </form>
+      <button id="login-qr-auth" class="text-button qr-entry" type="button" hidden>打开登录二维码</button>
     </section>
   </main>
 
   <main id="workbench" class="workbench" hidden>
     <aside class="sidebar" aria-label="项目">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">›_</span><span>AI 工作台</span></div>
+      <div class="brand"><span class="brand-mark" aria-hidden="true">›_</span><span>AI 工作台</span><button id="login-qr-workbench" class="text-button qr-entry" type="button" hidden>扫码入口</button></div>
       <div class="section-heading"><h2>项目</h2><button id="new-project" type="button" class="icon-button" aria-label="创建项目" title="创建项目">＋</button></div>
       <nav id="projects" class="nav-list" aria-label="项目"></nav>
-      <div class="account"><span id="avatar" class="avatar" aria-hidden="true"></span><span id="username"></span><button id="open-settings" type="button" class="text-button">设置</button><button id="logout" type="button" class="text-button">退出</button></div>
+      <div class="account"><span id="avatar" class="avatar" aria-hidden="true"></span><span id="username"></span><button id="open-account" type="button" class="text-button">账号</button><button id="logout" type="button" class="text-button">退出</button></div>
     </aside>
 
     <section class="main-panel" aria-label="工作区">
       <header class="topbar">
         <div class="context"><span id="project-name" class="muted">工作区</span><span id="chat-agent" class="muted"></span></div>
         <div class="project-actions">
+          <button id="manage-project" type="button" class="secondary" disabled>项目管理</button>
           <button id="preview-project" type="button" class="secondary" disabled>项目预览</button>
           <button id="files-toggle" type="button" class="secondary" aria-pressed="false" disabled>项目文件</button>
         </div>
@@ -50,6 +52,12 @@
               <h1 id="empty-title">创建第一个项目</h1>
               <p id="empty-description">每个项目都有自己的目录和预览。</p>
               <button id="empty-action" class="primary" type="button">创建项目</button>
+            </div>
+            <div id="project-disabled" class="empty project-disabled" hidden>
+              <h1>已被管理员禁用</h1>
+              <p>请联系管理员</p>
+              <p id="project-disabled-reason"></p>
+              <button id="refresh-project-status" type="button" class="secondary">刷新状态</button>
             </div>
             <div id="messages" class="messages"></div>
           </div>
@@ -87,13 +95,30 @@
     </section>
   </main>
 
-  <dialog id="settings-dialog">
-    <form id="settings-form">
-      <h2>工作台设置</h2>
-      <label>全局 Agent<select name="agent" required autofocus></select></label>
-      <p class="muted">这项设置对所有账户和项目生效。正在执行的任务会完成当前轮。</p>
-      <p id="settings-error" class="error" role="alert"></p>
-      <div class="dialog-actions"><button id="close-settings" class="secondary" type="button">取消</button><button class="primary" type="submit">保存</button></div>
+  <dialog id="account-dialog" aria-labelledby="account-dialog-title">
+    <form id="account-form">
+      <h2 id="account-dialog-title">注销账号</h2>
+      <p class="muted">注销后，你的账号、项目文件和消息会从工作台删除。</p>
+      <label>当前密码<input name="password" type="password" required maxlength="128" autocomplete="current-password"></label>
+      <label class="plan-option"><input name="confirm" type="checkbox" required>确认注销账号</label>
+      <p id="account-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button id="close-account" class="secondary" type="button">取消</button>
+        <button class="danger" type="submit">注销账号</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="project-manage-dialog" aria-labelledby="project-manage-title">
+    <form id="project-manage-form">
+      <h2 id="project-manage-title">项目管理</h2>
+      <label>项目名称<input name="name" required maxlength="60"></label>
+      <p id="project-manage-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button id="delete-project" class="danger" type="button">删除</button>
+        <a id="download-project" class="secondary">下载 ZIP</a>
+        <button class="primary" type="submit">重命名</button>
+        <button id="close-project-manage" class="secondary" type="button">关闭</button>
+      </div>
     </form>
   </dialog>
   <dialog id="project-dialog">
@@ -104,10 +129,17 @@
       <div class="dialog-actions"><button id="cancel-project" type="button" class="secondary">取消</button><button class="primary" type="submit">创建</button></div>
     </form>
   </dialog>
+  <dialog id="qr-dialog">
+    <h2>扫码登录 AI 工作台</h2>
+    <p class="muted">连接同一局域网后，用手机相机扫码。</p>
+    <img id="login-qr-image" class="login-qr-image" width="260" height="260" alt="AI 工作台登录二维码">
+    <a id="login-qr-address" class="qr-address"></a>
+    <div class="dialog-actions"><button id="close-qr" class="secondary" type="button">关闭</button></div>
+  </dialog>
   <dialog id="preview-dialog">
     <form id="preview-form">
       <h2>项目预览</h2>
-      <p class="muted">局域网模式下，远程设备可通过分配的 HTTPS 端口打开预览。</p>
+      <p class="muted">局域网模式下，可把运行中的预览链接分享给同学。</p>
       <div id="preview-options">
         <label>启动方式
           <select name="mode">
@@ -119,6 +151,11 @@
         <label id="preview-command" hidden>启动命令<input name="command" placeholder="例如 npm run dev" maxlength="1500"></label>
       </div>
       <p id="preview-status" role="status" class="muted"></p>
+      <div id="preview-share" class="preview-share" hidden>
+        <label for="preview-address">分享链接</label>
+        <div><input id="preview-address" type="text" readonly><button id="copy-preview" class="secondary" type="button">复制</button></div>
+        <p id="preview-copy-status" class="muted" role="status"></p>
+      </div>
       <p id="preview-error" role="alert" class="error"></p>
       <div class="dialog-actions">
         <button type="button" id="close-preview" class="secondary">关闭</button>

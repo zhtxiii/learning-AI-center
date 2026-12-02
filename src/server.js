@@ -1,12 +1,16 @@
 import { createServer as createHttpServer } from 'node:http';
-import { createServer as createHttpsServer } from 'node:https';
+import QRCode from 'qrcode';
 import { randomUUID } from 'node:crypto';
 import { constants, createReadStream, openSync, readFileSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
-import { db, authenticate, clearSessionCookie, login, session, createProject, projectPath, HttpError } from './store.js';
+import {
+  db, authenticate, clearSessionCookie, login, session, verifyPassword, studentAccount, renameAccount, changePassword,
+  deleteAccount, createProject, renameProject, deleteProject, projectInfo, enabledProject, projectPath, HttpError
+} from './store.js';
 import { agentList, requireAgent } from './agents.js';
-import { snapshot, subscribe, startTurn, stopTurn, answerQuestion, shutdownTurns } from './codex.js';
+import { snapshot, subscribe, startTurn, stopTurn, answerQuestion, cancelProjectTurn, shutdownTurns } from './codex.js';
 import { projectFiles } from './files.js';
+import { cancelProjectDownloads, sendProjectZip } from './project-download.js';
 import { prepareLan } from './lan.js';
 import { createUpload, getUpload, listUploads, turnUploads } from './uploads.js';
 import { previewStatus, shutdownPreviews, startPreview, stopPreview } from './preview.js';
@@ -15,24 +19,35 @@ if (!['darwin', 'linux'].includes(process.platform)) throw new Error('本服务�
 const port = Number(process.env.PORT || 8765);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT 无效。');
 const lan = process.argv.includes('--local') ? null : prepareLan();
-const localHosts = new Set(['127.0.0.1', 'localhost'].flatMap(address =>
-  port === 80 ? [address, `${address}:${port}`] : [`${address}:${port}`]
-));
-const remoteOrigins = new Map();
-for (const host of lan ? [lan.address, lan.hostname].filter(Boolean) : []) {
-  const url = new URL(`https://${host}:${port}`);
-  remoteOrigins.set(url.host, url.origin);
-  remoteOrigins.set(`${host}:${port}`, url.origin);
+function httpOrigins(hosts) {
+  const origins = new Map();
+  for (const host of hosts) {
+    const authority = `${host}:${port}`;
+    const url = new URL('http://' + authority);
+    origins.set(authority, url.origin);
+    origins.set(url.host, url.origin);
+  }
+  return origins;
 }
+
+const localOrigins = httpOrigins(['127.0.0.1', 'localhost']);
+const remoteOrigins = httpOrigins(lan ? [lan.address, lan.hostname].filter(Boolean) : []);
+const lanUrl = lan ? new URL(`http://${lan.address}:${port}`).href : null;
+const loginQr = lanUrl ? await QRCode.toBuffer(lanUrl, { width: 360, margin: 4 }) : null;
 const styles = "default-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
   ['/app.js', ['app.js', 'text/javascript']],
-  ['/style.css', ['style.css', 'text/css']]
+  ['/style.css', ['style.css', 'text/css']],
+  ['/admin', ['admin.html', 'text/html']],
+  ['/admin.js', ['admin.js', 'text/javascript']]
 ].map(([route, [file, type]]) => [route, { type, data: readFileSync(new URL(`../public/${file}`, import.meta.url)) }]));
 
 const streams = new Map();
 const settingsListeners = new Set();
+const projectStreams = new Map();
+const getAnyProject = db.prepare('SELECT * FROM projects WHERE id = ?');
+const listProjects = db.prepare('SELECT * FROM projects WHERE user_id = ? ORDER BY name COLLATE NOCASE');
 const getProject = db.prepare('SELECT * FROM projects WHERE id = ? AND user_id = ?');
 const getProjectChat = db.prepare('SELECT * FROM chats WHERE project_id = ?');
 const createProjectChat = db.prepare(`
@@ -81,11 +96,16 @@ async function sendUpload(res, item, download) {
   await pipeline(createReadStream(item.path, { fd }), res);
 }
 
-function eventStream(req, res, user, chatId, secure) {
+function eventStream(req, res, user, chatId, projectId) {
   const group = streams.get(user.hash) || new Set();
   if (group.size >= 10) throw new HttpError(429, '打开的项目页面过多。');
   streams.set(user.hash, group);
   group.add(res);
+  const projectGroup = projectId ? projectStreams.get(projectId) || new Set() : null;
+  if (projectGroup) {
+    projectStreams.set(projectId, projectGroup);
+    projectGroup.add(res);
+  }
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });
   res.flushHeaders();
   const send = state => {
@@ -97,42 +117,184 @@ function eventStream(req, res, user, chatId, secure) {
   const unsubscribe = chatId ? subscribe(chatId, send) : () => settingsListeners.delete(settings);
   if (!chatId) settingsListeners.add(settings);
   const heartbeat = setInterval(() => {
-    if (!session(req, secure)) res.end();
+    if (!session(req)) res.end();
     else res.write(': heartbeat\n\n');
   }, 15_000);
   res.on('close', () => {
     clearInterval(heartbeat);
     unsubscribe();
     group.delete(res);
+    if (projectGroup) {
+      projectGroup.delete(res);
+      if (!projectGroup.size) projectStreams.delete(projectId);
+    }
     if (!group.size) streams.delete(user.hash);
   });
   if (chatId) send(snapshot(chatId));
   else settings(currentAgent());
 }
 
-async function serve(req, res, secure) {
+function notifyProject(project, deleted = false) {
+  for (const res of projectStreams.get(project.id) || []) {
+    if (res.writableEnded) continue;
+    res.write(`event: project\ndata: ${JSON.stringify({ ...projectInfo(project), deleted })}\n\n`);
+    if (deleted || project.disabled_reason !== null) res.end();
+  }
+}
+
+function haltProject(id) {
+  stopPreview(id);
+  cancelProjectDownloads(id);
+  cancelProjectTurn(id);
+}
+
+function endSessions(hashes) {
+  for (const { hash } of hashes) {
+    for (const stream of streams.get(hash) || []) stream.end();
+  }
+}
+
+const sessionHashes = id => db.prepare('SELECT hash FROM sessions WHERE user_id = ?').all(id);
+const publicUser = user => user ? { name: user.name, role: user.role } : null;
+
+function removeUser(id, allowDisabled) {
+  const projects = listProjects.all(id);
+  if (!allowDisabled && projects.some(project => project.disabled_reason !== null)) {
+    throw new HttpError(403, '账号下有已禁用的项目，注销请联系管理员。');
+  }
+  const hashes = sessionHashes(id);
+  for (const project of projects) haltProject(project.id);
+  deleteAccount(id, { allowDisabled });
+  for (const project of projects) notifyProject(project, true);
+  endSessions(hashes);
+}
+
+function removeProject(project) {
+  haltProject(project.id);
+  deleteProject(project);
+  notifyProject(project, true);
+}
+
+const confirm = data => {
+  if (data.confirm !== true) throw new HttpError(400, '请先确认此操作。');
+};
+
+function previewRequest(project, action, method, res, data, hostname) {
+  if (action === 'preview' && method === 'GET') {
+    return json(res, 200, project.disabled_reason === null ? previewStatus(project.id, hostname) : { status: 'disabled' });
+  }
+  if (method !== 'POST') throw new HttpError(405, '请求方式无效。');
+  if (action === 'preview/stop') return json(res, 200, stopPreview(project.id));
+  return startPreview(enabledProject(project.id), data, lan, hostname).then(status => json(res, 200, status));
+}
+
+async function serveAdmin(req, res, pathname, method, hostname) {
+  if (pathname === '/api/admin/settings' && method === 'GET') {
+    return json(res, 200, { agents: agentList(), defaultAgent: currentAgent() });
+  }
+  if (pathname === '/api/admin/settings' && method === 'POST') {
+    const { agent } = await body(req);
+    requireAgent(agent);
+    setAgent.run(agent);
+    for (const listener of settingsListeners) listener(agent);
+    return json(res, 200, { defaultAgent: agent });
+  }
+  if (pathname === '/api/admin/accounts') {
+    if (method === 'GET') {
+      return json(res, 200, { accounts: db.prepare(`
+        SELECT users.id, users.name, count(projects.id) AS projects FROM users
+        LEFT JOIN projects ON projects.user_id = users.id
+        WHERE users.role = 'student' GROUP BY users.id ORDER BY users.name COLLATE NOCASE
+      `).all() });
+    }
+    const { name, password } = await body(req);
+    const account = await authenticate(name, password, true);
+    return json(res, 201, { id: account.id, name: account.name });
+  }
+  const accountMatch = pathname.match(/^\/api\/admin\/accounts\/([a-f0-9-]+)\/(projects|rename|password|delete)$/);
+  if (accountMatch) {
+    const [, id, action] = accountMatch;
+    studentAccount(id);
+    if (method === 'GET' && action === 'projects') return json(res, 200, { projects: listProjects.all(id).map(projectInfo) });
+    if (method !== 'POST' || action === 'projects') throw new HttpError(405, '请求方式无效。');
+    const data = await body(req);
+    if (action === 'rename') return json(res, 200, renameAccount(id, data.name));
+    if (action === 'password') {
+      endSessions(await changePassword(id, data.password));
+      return json(res, 200, {});
+    }
+    confirm(data);
+    removeUser(id, true);
+    return json(res, 200, {});
+  }
+  const match = pathname.match(/^\/api\/admin\/projects\/([a-f0-9-]+)\/(messages|zip|delete|disable|enable|preview(?:\/stop)?)$/);
+  if (match) {
+    const [, id, action] = match;
+    const data = method === 'POST' ? await body(req) : null;
+    const project = getAnyProject.get(id);
+    if (!project) throw new HttpError(404, '项目不存在。');
+    if (action.startsWith('preview')) return previewRequest(project, action, method, res, data, hostname);
+    if (method === 'GET' && action === 'messages') {
+      const chat = getProjectChat.get(id);
+      return json(res, 200, { messages: chat ? snapshot(chat.id).messages : [] });
+    }
+    if (method === 'GET' && action === 'zip') return sendProjectZip(res, project);
+    if (method === 'POST' && action === 'delete') {
+      confirm(data);
+      removeProject(project);
+      return json(res, 200, {});
+    }
+    if (method === 'POST' && ['disable', 'enable'].includes(action)) {
+      if (action === 'disable' && data.reason !== undefined && (typeof data.reason !== 'string' || data.reason.length > 500)) {
+        throw new HttpError(400, '禁用原因最多 500 个字符。');
+      }
+      const reason = action === 'disable' ? data.reason?.trim() || '未知原因' : null;
+      db.prepare('UPDATE projects SET disabled_reason = ? WHERE id = ?').run(reason, id);
+      if (reason !== null) haltProject(id);
+      const updated = getAnyProject.get(id);
+      notifyProject(updated);
+      return json(res, 200, projectInfo(updated));
+    }
+  }
+  throw new HttpError(404, '找不到该页面。');
+}
+
+async function serve(req, res, origins) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Security-Policy', styles);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
 
   try {
-    if (!(secure ? remoteOrigins : localHosts).has(req.headers.host)) {
+    const origin = origins.get(req.headers.host);
+    if (!origin) {
       throw new HttpError(403, '请使用工作台启动时显示的地址。');
     }
-    const origin = secure ? remoteOrigins.get(req.headers.host) : new URL(`http://${req.headers.host}`).origin;
     const { pathname, searchParams } = new URL(req.url, origin);
     const method = req.method;
-    if (method !== 'GET' && (method !== 'POST' || req.headers.origin !== origin)) {
+    const hostname = origins === remoteOrigins ? new URL(origin).hostname : null;
+    if ((req.headers.origin && req.headers.origin !== origin) ||
+        (method !== 'GET' && (method !== 'POST' || req.headers.origin !== origin))) {
       throw new HttpError(403, '请求来源无效。');
     }
+    const user = session(req);
     if (method === 'GET' && assets.has(pathname)) {
+      if ((pathname === '/admin' || pathname === '/admin.js') && user?.role !== 'admin') {
+        throw new HttpError(404, '找不到该页面。');
+      }
+      if (pathname === '/' && user?.role === 'admin') return res.writeHead(303, { Location: '/admin' }).end();
       const asset = assets.get(pathname);
       res.writeHead(200, { 'Content-Type': `${asset.type}; charset=utf-8` });
       return res.end(asset.data);
     }
-    const user = session(req, secure);
-    if (method === 'GET' && pathname === '/api/me') return json(res, 200, { user: user ? { name: user.name } : null });
+    if (method === 'GET' && pathname === '/login-qr.png' && loginQr) {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      return res.end(loginQr);
+    }
+    if (method === 'GET' && pathname === '/api/me') {
+      return json(res, 200, { user: publicUser(user), lanUrl });
+    }
     if (method === 'POST' && ['/api/register', '/api/login'].includes(pathname)) {
       const data = await body(req);
       if (pendingAuth >= 8) throw new HttpError(429, '登录请求较多，请稍后重试。');
@@ -143,8 +305,8 @@ async function serve(req, res, secure) {
           db.prepare('DELETE FROM sessions WHERE hash = ?').run(user.hash);
           for (const stream of streams.get(user.hash) || []) stream.end();
         }
-        res.setHeader('Set-Cookie', login(account, secure));
-        return json(res, 200, { user: { name: account.name } });
+        res.setHeader('Set-Cookie', login(account));
+        return json(res, 200, { user: publicUser(account) });
       } finally { pendingAuth--; }
     }
     if (!user) throw new HttpError(401, '请先登录。');
@@ -152,37 +314,56 @@ async function serve(req, res, secure) {
     if (method === 'POST' && pathname === '/api/logout') {
       db.prepare('DELETE FROM sessions WHERE hash = ?').run(user.hash);
       for (const stream of streams.get(user.hash) || []) stream.end();
-      res.setHeader('Set-Cookie', clearSessionCookie(secure));
+      res.setHeader('Set-Cookie', clearSessionCookie());
       return json(res, 200, {});
     }
-    if (method === 'GET' && pathname === '/api/settings/events') return eventStream(req, res, user, null, secure);
-    if (method === 'POST' && pathname === '/api/settings') {
-      const { agent } = await body(req);
-      requireAgent(agent);
-      setAgent.run(agent);
-      for (const listener of settingsListeners) listener(agent);
-      return json(res, 200, { defaultAgent: agent });
+    if (pathname.startsWith('/api/admin/')) {
+      if (user.role !== 'admin') throw new HttpError(403, '需要管理员权限。');
+      return await serveAdmin(req, res, pathname, method, hostname);
     }
+    if (user.role !== 'student') throw new HttpError(403, '请在管理页面操作。');
+    if (method === 'POST' && pathname === '/api/account/delete') {
+      const data = await body(req);
+      confirm(data);
+      if (pendingAuth >= 8) throw new HttpError(429, '验证请求较多，请稍后重试。');
+      pendingAuth++;
+      try { await verifyPassword(user.id, data.password); } finally { pendingAuth--; }
+      if (session(req)?.id !== user.id) throw new HttpError(401, '请重新登录。');
+      removeUser(user.id, false);
+      res.setHeader('Set-Cookie', clearSessionCookie());
+      return json(res, 200, {});
+    }
+    if (method === 'GET' && pathname === '/api/settings/events') return eventStream(req, res, user, null);
+    if (method === 'POST' && pathname === '/api/settings') throw new HttpError(403, '需要管理员权限。');
     if (pathname === '/api/projects') {
       if (method === 'GET') {
-        const projects = db.prepare('SELECT id, name FROM projects WHERE user_id = ? ORDER BY name COLLATE NOCASE').all(user.id);
+        const projects = listProjects.all(user.id).map(projectInfo);
         return json(res, 200, { projects, agents: agentList(), defaultAgent: currentAgent() });
       }
       return json(res, 201, createProject(user.id, (await body(req)).name));
     }
-    const projectMatch = pathname.match(/^\/api\/projects\/([a-f0-9-]+)\/(events|turn|stop|answers(?:\/([a-f0-9-]+))|files|file|preview(?:\/stop)?|uploads(?:\/([a-f0-9-]+))?)$/);
+    const projectMatch = pathname.match(/^\/api\/projects\/([a-f0-9-]+)\/(events|turn|stop|rename|delete|zip|answers(?:\/([a-f0-9-]+))|files|file|preview(?:\/stop)?|uploads(?:\/([a-f0-9-]+))?)$/);
     if (projectMatch) {
       const [, id, action, questionId, uploadId] = projectMatch;
       const project = getProject.get(id, user.id);
       if (!project) throw new HttpError(404, '项目不存在。');
-      if (action === 'preview') {
-        const hostname = secure ? new URL(origin).hostname : null;
-        if (method === 'GET') return json(res, 200, previewStatus(id, hostname));
-        return json(res, 200, await startPreview(project, await body(req), lan, hostname));
+      enabledProject(id);
+      if (method === 'GET' && action === 'zip') return await sendProjectZip(res, project);
+      if (method === 'POST' && ['rename', 'delete'].includes(action)) {
+        const data = await body(req);
+        const current = enabledProject(id);
+        if (action === 'rename') {
+          const renamed = renameProject(current, data.name);
+          notifyProject(renamed);
+          return json(res, 200, projectInfo(renamed));
+        }
+        confirm(data);
+        removeProject(current);
+        return json(res, 200, {});
       }
-      if (action === 'preview/stop') {
-        if (method !== 'POST') throw new HttpError(405, '此地址用于停止项目预览。');
-        return json(res, 200, stopPreview(id));
+      if (action.startsWith('preview')) {
+        const data = method === 'POST' ? await body(req) : null;
+        return await previewRequest(enabledProject(id), action, method, res, data, hostname);
       }
       if (uploadId) {
         if (method !== 'GET') throw new HttpError(405, '此地址用于读取项目资料。');
@@ -193,11 +374,12 @@ async function serve(req, res, secure) {
         return json(res, 201, await createUpload(req, project, searchParams.get('name')));
       }
       if (method === 'GET' && action === 'events') {
-        return eventStream(req, res, user, projectChat(project).id, secure);
+        return eventStream(req, res, user, projectChat(project).id, id);
       }
       if (method === 'POST' && action === 'turn') {
         const { text, plan, attachments } = await body(req);
-        startTurn(projectChat(project), project, currentAgent(), text, plan === true, turnUploads(project, attachments));
+        const current = enabledProject(id);
+        startTurn(projectChat(current), current, currentAgent(), text, plan === true, turnUploads(current, attachments));
         return json(res, 202, {});
       }
       if (method === 'POST' && action === 'stop') {
@@ -206,7 +388,8 @@ async function serve(req, res, secure) {
         return json(res, 200, {});
       }
       if (method === 'POST' && questionId) {
-        answerQuestion(projectChat(project).id, questionId, (await body(req)).answers);
+        const { answers } = await body(req);
+        answerQuestion(projectChat(enabledProject(id)).id, questionId, answers);
         return json(res, 200, {});
       }
       if (method === 'GET' && ['files', 'file'].includes(action)) {
@@ -223,8 +406,10 @@ async function serve(req, res, secure) {
   }
 }
 
-const server = createHttpServer((req, res) => serve(req, res, false));
-const remote = lan && createHttpsServer({ key: lan.key, cert: lan.cert }, (req, res) => serve(req, res, true));
+const server = createHttpServer((req, res) => {
+  const origins = req.socket.localAddress === '127.0.0.1' ? localOrigins : remoteOrigins;
+  return serve(req, res, origins);
+});
 let closing = false;
 
 function shutdown() {
@@ -234,12 +419,12 @@ function shutdown() {
   shutdownTurns();
   for (const group of streams.values()) for (const res of group) res.end();
   server.close();
-  remote?.close();
 }
 
-server.listen(port, '127.0.0.1', () => console.log(`Codex 工作台正在运行 http://127.0.0.1:${port}`));
-remote?.listen(port, lan?.address, () => {
+server.listen(port, lan ? '0.0.0.0' : '127.0.0.1', () => {
+  console.log(`Codex 工作台正在运行 http://127.0.0.1:${port}`);
+  if (!lan) return;
   for (const origin of new Set(remoteOrigins.values())) console.log(`局域网入口 ${origin}`);
-  console.log(`远程设备信任证书 ${lan.caCert}`);
+  console.log(`登录二维码 ${new URL('login-qr.png', lanUrl)}`);
 });
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, shutdown);

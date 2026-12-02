@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID, createHash, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { join, resolve } from 'node:path';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
@@ -45,6 +46,13 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS attachments_project ON attachments(project_id);
 `);
 
+if (!db.prepare('PRAGMA table_info(users)').all().some(column => column.name === 'role')) {
+  db.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'student'");
+}
+if (!db.prepare('PRAGMA table_info(projects)').all().some(column => column.name === 'disabled_reason')) {
+  db.exec('ALTER TABLE projects ADD COLUMN disabled_reason TEXT');
+}
+
 if (!db.prepare('PRAGMA table_info(chats)').all().some(column => column.name === 'agent')) {
   db.exec("ALTER TABLE chats ADD COLUMN agent TEXT NOT NULL DEFAULT 'codex'");
 }
@@ -86,25 +94,32 @@ export class HttpError extends Error {
   }
 }
 
-export async function authenticate(name, password, register) {
-  name = typeof name === 'string' ? name.trim().toLowerCase() : '';
-  if (!/^[a-z0-9_-]{3,32}$/.test(name) || typeof password !== 'string' || password.length < 8 || password.length > 128) {
-    throw new HttpError(400, '用户名须为 3–32 位字母、数字、下划线或连字符，密码至少 8 位且至多 128 位。');
+function username(value, reserved = false) {
+  const name = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (name === 'admin' && !reserved) throw new HttpError(400, '该用户名为保留用户名。');
+  if (!/^[a-z0-9_-]{3,32}$/.test(name)) throw new HttpError(400, '用户名须为 3–32 位字母、数字、下划线或连字符。');
+  return name;
+}
+
+function validatePassword(password) {
+  if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+    throw new HttpError(400, '密码须为 8–128 位字符。');
   }
-  const current = db.prepare('SELECT * FROM users WHERE name = ?').get(name);
-  if (!register) {
-    const candidate = await derive(password, current?.salt ?? dummySalt, 64);
-    if (!current || !timingSafeEqual(candidate, Buffer.from(current.password, 'hex'))) {
-      throw new HttpError(401, '用户名或密码不正确。');
-    }
-    return { id: current.id, name };
-  }
+}
+
+async function passwordRecord(password) {
+  validatePassword(password);
   const salt = randomBytes(16).toString('hex');
-  const key = await derive(password, salt, 64);
+  return { salt, key: (await derive(password, salt, 64)).toString('hex') };
+}
+
+async function createAccount(name, password, role) {
+  const { salt, key } = await passwordRecord(password);
   const id = randomUUID();
   db.exec('BEGIN');
   try {
-    const inserted = db.prepare('INSERT OR IGNORE INTO users VALUES (?, ?, ?, ?)').run(id, name, salt, key.toString('hex'));
+    const inserted = db.prepare('INSERT OR IGNORE INTO users (id, name, salt, password, role) VALUES (?, ?, ?, ?, ?)')
+      .run(id, name, salt, key, role);
     if (!inserted.changes) throw new HttpError(409, '用户名已被使用。');
     mkdirSync(join(workspace, id), { mode: 0o700 });
     db.exec('COMMIT');
@@ -112,31 +127,94 @@ export async function authenticate(name, password, register) {
     db.exec('ROLLBACK');
     throw error;
   }
+  return { id, name, role };
+}
+
+export function bootstrapAdmin(password) {
+  return createAccount('admin', password, 'admin');
+}
+
+export async function authenticate(name, password, register) {
+  name = username(name, !register);
+  if (register) return createAccount(name, password, 'student');
+  validatePassword(password);
+  const current = db.prepare('SELECT * FROM users WHERE name = ?').get(name);
+  const candidate = await derive(password, current?.salt ?? dummySalt, 64);
+  if (!current || !timingSafeEqual(candidate, Buffer.from(current.password, 'hex'))) {
+    throw new HttpError(401, '用户名或密码不正确。');
+  }
+  const latest = db.prepare('SELECT * FROM users WHERE id = ?').get(current.id);
+  if (latest?.name !== current.name || latest?.salt !== current.salt || latest?.password !== current.password) {
+    throw new HttpError(401, '用户名或密码不正确。');
+  }
+  return { id: latest.id, name: latest.name, role: latest.role };
+}
+
+export async function verifyPassword(id, password) {
+  validatePassword(password);
+  const user = db.prepare("SELECT salt, password FROM users WHERE id = ? AND role = 'student'").get(id);
+  const candidate = await derive(password, user?.salt ?? dummySalt, 64);
+  if (!user || !timingSafeEqual(candidate, Buffer.from(user.password, 'hex'))) {
+    throw new HttpError(403, '当前密码不正确。');
+  }
+  const current = db.prepare("SELECT salt, password FROM users WHERE id = ? AND role = 'student'").get(id);
+  if (current?.salt !== user.salt || current?.password !== user.password) throw new HttpError(409, '账号已变更，请重新登录。');
+}
+
+export function studentAccount(id) {
+  const user = db.prepare("SELECT id, name FROM users WHERE id = ? AND role = 'student'").get(id);
+  if (!user) throw new HttpError(404, '账号不存在。');
+  return user;
+}
+
+export function renameAccount(id, value) {
+  studentAccount(id);
+  const name = username(value);
+  if (db.prepare('SELECT 1 FROM users WHERE name = ? AND id <> ?').get(name, id)) {
+    throw new HttpError(409, '用户名已被使用。');
+  }
+  db.prepare("UPDATE users SET name = ? WHERE id = ? AND role = 'student'").run(name, id);
   return { id, name };
 }
 
-function sessionCookie(token, maxAge, secure) {
-  const name = secure ? '__Host-workbench' : 'workbench';
-  return `${name}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
+export async function changePassword(id, password) {
+  const { salt, key } = await passwordRecord(password);
+  studentAccount(id);
+  db.exec('BEGIN');
+  try {
+    const revoked = db.prepare('SELECT hash FROM sessions WHERE user_id = ?').all(id);
+    db.prepare("UPDATE users SET salt = ?, password = ? WHERE id = ? AND role = 'student'").run(salt, key, id);
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+    db.exec('COMMIT');
+    return revoked;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
-export function clearSessionCookie(secure) {
-  return sessionCookie('', 0, secure);
+function sessionCookie(token, maxAge) {
+  return `workbench=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}`;
 }
 
-export function login(user, secure) {
+export function clearSessionCookie() {
+  return sessionCookie('', 0);
+}
+
+export function login(user) {
   const token = randomBytes(32).toString('hex');
   db.prepare('DELETE FROM sessions WHERE expires <= ?').run(Date.now());
   db.prepare('INSERT INTO sessions VALUES (?, ?, ?)').run(digest(token), user.id, Date.now() + expiry);
-  return sessionCookie(token, expiry / 1000, secure);
+  return sessionCookie(token, expiry / 1000);
 }
 
-export function session(req, secure) {
-  const pattern = secure ? /(?:^|;\s*)__Host-workbench=([a-f0-9]{64})(?:;|$)/ : /(?:^|;\s*)workbench=([a-f0-9]{64})(?:;|$)/;
-  const token = req.headers.cookie?.match(pattern)?.[1];
-  if (!token) return null;
+export function session(req) {
+  const cookies = (req.headers.cookie || '').split(/;\s*/).filter(cookie => cookie.startsWith('workbench='));
+  if (cookies.length !== 1) return null;
+  const token = cookies[0].slice('workbench='.length);
+  if (!/^[a-f0-9]{64}$/.test(token)) return null;
   const hash = digest(token);
-  const user = db.prepare('SELECT users.id, users.name, sessions.expires FROM sessions JOIN users ON users.id = user_id WHERE hash = ? AND expires > ?').get(hash, Date.now());
+  const user = db.prepare('SELECT users.id, users.name, users.role, sessions.expires FROM sessions JOIN users ON users.id = user_id WHERE hash = ? AND expires > ?').get(hash, Date.now());
   return user ? { ...user, hash } : null;
 }
 
@@ -151,12 +229,11 @@ export function projectPath(project) {
 }
 
 export function createProject(userId, name) {
-  if (typeof name !== 'string' || !name.trim() || name.trim().length > 60) throw new HttpError(400, '请输入 1–60 个字符的项目名称。');
-  name = name.trim();
+  name = projectName(name);
   const id = randomUUID();
   db.exec('BEGIN');
   try {
-    const inserted = db.prepare('INSERT OR IGNORE INTO projects VALUES (?, ?, ?)').run(id, userId, name);
+    const inserted = db.prepare('INSERT OR IGNORE INTO projects (id, user_id, name) VALUES (?, ?, ?)').run(id, userId, name);
     if (!inserted.changes) throw new HttpError(409, '你已有同名项目。');
     mkdirSync(join(workspace, userId, id), { mode: 0o700 });
     db.exec('COMMIT');
@@ -165,4 +242,87 @@ export function createProject(userId, name) {
     throw error;
   }
   return { id, name };
+}
+
+function projectName(value) {
+  if (typeof value !== 'string' || !value.trim() || value.trim().length > 60 || /[\x00-\x1f\x7f]/.test(value)) {
+    throw new HttpError(400, '请输入 1–60 个字符的项目名称。');
+  }
+  return value.trim();
+}
+
+export function renameProject(project, value) {
+  const name = projectName(value);
+  if (db.prepare('SELECT 1 FROM projects WHERE user_id = ? AND name = ? AND id <> ?').get(project.user_id, name, project.id)) {
+    throw new HttpError(409, '你已有同名项目。');
+  }
+  db.prepare('UPDATE projects SET name = ? WHERE id = ?').run(name, project.id);
+  return { ...project, name };
+}
+
+export function projectInfo(project) {
+  return { id: project.id, name: project.name, disabledReason: project.disabled_reason ?? null };
+}
+
+export function enabledProject(id) {
+  const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(id);
+  if (!project) throw new HttpError(404, '项目不存在。');
+  if (project.disabled_reason !== null) {
+    throw new HttpError(403, '已被管理员禁用\n请联系管理员\n原因：' + project.disabled_reason);
+  }
+  return project;
+}
+
+const remove = path => { void rm(path, { recursive: true, force: true }).catch(error => console.error('删除项目数据：', error.code)); };
+
+function removeWithFiles(directory, agentStates, update) {
+  const trash = mkdtempSync(join(root, '.removed-'));
+  const staged = [];
+  db.exec('BEGIN');
+  try {
+    for (const [index, path] of [directory, ...agentStates].entries()) {
+      if (!lstatSync(path, { throwIfNoEntry: false })) continue;
+      const target = join(trash, String(index));
+      renameSync(path, target);
+      staged.push([target, path]);
+    }
+    update();
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    for (const [target, path] of staged.reverse()) renameSync(target, path);
+    throw error;
+  }
+  remove(trash);
+}
+
+function deleteProjectRows(id) {
+  db.prepare('DELETE FROM messages WHERE chat_id IN (SELECT id FROM chats WHERE project_id = ?)').run(id);
+  db.prepare('DELETE FROM chats WHERE project_id = ?').run(id);
+  db.prepare('DELETE FROM attachments WHERE project_id = ?').run(id);
+  db.prepare('DELETE FROM projects WHERE id = ?').run(id);
+}
+
+const agentStates = projects => projects.flatMap(project =>
+  db.prepare('SELECT id FROM chats WHERE project_id = ?').all(project.id)
+    .map(chat => join(root, 'agent-chats', chat.id)));
+
+export function deleteProject(project) {
+  removeWithFiles(join(workspace, project.user_id, project.id), agentStates([project]), () => deleteProjectRows(project.id));
+}
+
+export function deleteAccount(id, { allowDisabled = false } = {}) {
+  studentAccount(id);
+  const projects = db.prepare('SELECT id, disabled_reason FROM projects WHERE user_id = ?').all(id);
+  if (!allowDisabled && projects.some(project => project.disabled_reason !== null)) {
+    throw new HttpError(403, '账号下有已禁用的项目，注销请联系管理员。');
+  }
+  removeWithFiles(join(workspace, id), agentStates(projects), () => {
+    for (const project of projects) deleteProjectRows(project.id);
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'user_settings'").get()) {
+      db.prepare('DELETE FROM user_settings WHERE user_id = ?').run(id);
+    }
+    db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  });
 }

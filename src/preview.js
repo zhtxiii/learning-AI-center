@@ -2,7 +2,6 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { lstatSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer, request } from 'node:http';
-import { createServer as createHttpsServer } from 'node:https';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -33,7 +32,7 @@ function authorized(run, req) {
   const site = req.headers['sec-fetch-site'];
   if (site && site !== 'same-origin' && site !== 'none' &&
       !(req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document' && req.method === 'GET')) return false;
-  return (req.headers.cookie || '').split(/;\s*/).includes(`${run.cookieName}=${run.token}`);
+  return run.lan || (req.headers.cookie || '').split(/;\s*/).includes(`${run.cookieName}=${run.token}`);
 }
 
 function backendRequest(run, req, upgrade = false) {
@@ -47,7 +46,7 @@ function backendRequest(run, req, upgrade = false) {
   }
   delete headers.forwarded;
   headers['x-forwarded-host'] = req.headers.host;
-  headers['x-forwarded-proto'] = run.lan ? 'https' : 'http';
+  headers['x-forwarded-proto'] = 'http';
   return request({ socketPath: run.socket, path: req.url, method: req.method, headers });
 }
 
@@ -55,11 +54,11 @@ function gateway(run) {
   const handler = (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!run.origins.has(req.headers.host)) return res.writeHead(404).end();
-    if (req.url === '/__workbench_open/' + run.token && req.method === 'GET') {
+    if (!run.lan && req.url === '/__workbench_open/' + run.token && req.method === 'GET') {
       res.writeHead(303, {
         Location: '/',
         'Referrer-Policy': 'no-referrer',
-        'Set-Cookie': `${run.cookieName}=${run.token}; HttpOnly; SameSite=Lax; Path=/${run.lan ? '; Secure' : ''}`
+        'Set-Cookie': `${run.cookieName}=${run.token}; HttpOnly; SameSite=Lax; Path=/`
       }).end();
       return;
     }
@@ -88,7 +87,7 @@ function gateway(run) {
     res.once('close', () => upstream.destroy());
     req.pipe(upstream);
   };
-  const server = run.lan ? createHttpsServer({ key: run.lan.key, cert: run.lan.cert }, handler) : createServer(handler);
+  const server = createServer(handler);
   server.on('upgrade', (req, socket, head) => {
     if (!authorized(run, req)) return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
     const upstream = backendRequest(run, req, true);
@@ -145,7 +144,7 @@ export function previewStatus(projectId, hostname) {
   if (!run) return { status: 'stopped' };
   if (!run.ready) return { status: 'starting' };
   const origin = run.origins.get(`${hostname}:${run.port}`) || run.origins.values().next().value;
-  return { status: 'running', port: run.port, url: origin + '/__workbench_open/' + run.token };
+  return { status: 'running', port: run.port, url: run.lan ? origin + '/' : origin + '/__workbench_open/' + run.token, shareable: Boolean(run.lan) };
 }
 
 function previewPorts(lan) {
@@ -246,7 +245,7 @@ export async function startPreview(project, { command = '', directory = '' }, la
   const tag = randomBytes(8).toString('hex');
   const run = {
     id: project.id, worker, socket, scratch, lan, token: randomBytes(32).toString('hex'),
-    origins: new Map(), cookieName: lan ? `__Host-wb-preview-${tag}` : 'wb_preview',
+    origins: new Map(), cookieName: 'wb_preview',
     appCookiePrefix: `wb-app-${tag}-`, log: '', ready: false
   };
   run.gateway = gateway(run);
@@ -263,7 +262,7 @@ export async function startPreview(project, { command = '', directory = '' }, la
         run.port = await listenPreview(run, ports);
         if (active.get(project.id) !== run) break;
         const hosts = lan ? [lan.hostname, lan.address].filter(Boolean) : [`preview-${tag}.localhost`];
-        for (const host of hosts) run.origins.set(`${host}:${run.port}`, `${lan ? 'https' : 'http'}://${host}:${run.port}`);
+        for (const host of hosts) run.origins.set(`${host}:${run.port}`, `http://${host}:${run.port}`);
         run.ready = true;
         return previewStatus(project.id, hostname);
       }
