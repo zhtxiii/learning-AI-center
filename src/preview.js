@@ -7,11 +7,16 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { sandboxCommand } from './codex.js';
-import { HttpError, projectPath, uploadFolder } from './store.js';
+import { db, HttpError, projectPath, uploadFolder } from './store.js';
 
 const shim = fileURLToPath(new URL('./preview-listen.cjs', import.meta.url));
 const staticServer = fileURLToPath(new URL('./preview-static.js', import.meta.url));
 const active = new Map();
+const readSettings = db.prepare('SELECT command, directory FROM project_preview_settings WHERE project_id = ?');
+const saveSettings = db.prepare(`
+  INSERT INTO project_preview_settings (project_id, command, directory) VALUES (?, ?, ?)
+  ON CONFLICT(project_id) DO UPDATE SET command = excluded.command, directory = excluded.directory
+`);
 const hopHeaders = ['connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate', 'proxy-authorization',
   'transfer-encoding', 'upgrade', 'te', 'trailer'];
 
@@ -139,6 +144,10 @@ function stop(run) {
   rmSync(run.scratch, { recursive: true, force: true });
 }
 
+export function previewSettings(projectId) {
+  return readSettings.get(projectId) ?? { command: '', directory: '' };
+}
+
 export function previewStatus(projectId, hostname) {
   const run = active.get(projectId);
   if (!run) return { status: 'stopped' };
@@ -218,8 +227,14 @@ function linuxPreview(cwd, scratch, command, directory, environment) {
   };
 }
 
-export async function startPreview(project, { command = '', directory = '' }, lan, hostname) {
-  if (active.has(project.id)) return previewStatus(project.id, hostname);
+export async function startPreview(project, settings, lan, hostname, rememberSettings) {
+  const existing = active.get(project.id);
+  if (existing) {
+    await existing.starting;
+    return previewStatus(project.id, hostname);
+  }
+  const explicit = Object.hasOwn(settings, 'command') || Object.hasOwn(settings, 'directory');
+  const { command = '', directory = '' } = explicit ? settings : previewSettings(project.id);
   if (typeof command !== 'string' || command.length > 1500 || command.includes('\0') ||
       typeof directory !== 'string' || directory.length > 256 || directory.includes('\0') ||
       directory.startsWith('/') || directory.split('/').includes('..') || (command.trim() && directory.trim())) {
@@ -244,7 +259,7 @@ export async function startPreview(project, { command = '', directory = '' }, la
   const worker = spawn(launch.executable, launch.args, { cwd, env: launch.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const tag = randomBytes(8).toString('hex');
   const run = {
-    id: project.id, worker, socket, scratch, lan, token: randomBytes(32).toString('hex'),
+    id: project.id, worker, socket, scratch, lan, tag, token: randomBytes(32).toString('hex'),
     origins: new Map(), cookieName: 'wb_preview',
     appCookiePrefix: `wb-app-${tag}-`, log: '', ready: false
   };
@@ -256,15 +271,22 @@ export async function startPreview(project, { command = '', directory = '' }, la
   }
   worker.once('error', error => { run.log += error.message; stop(run); });
   worker.once('exit', () => stop(run));
+  run.starting = waitForPreview(run, ports);
+  await run.starting;
+  if (rememberSettings && explicit) saveSettings.run(project.id, command.trim(), directory.trim());
+  return previewStatus(project.id, hostname);
+}
+
+async function waitForPreview(run, ports) {
   try {
-    for (let count = 0; count < 150 && active.get(project.id) === run; count++) {
-      if (await probe(socket) && active.get(project.id) === run) {
+    for (let count = 0; count < 150 && active.get(run.id) === run; count++) {
+      if (await probe(run.socket) && active.get(run.id) === run) {
         run.port = await listenPreview(run, ports);
-        if (active.get(project.id) !== run) break;
-        const hosts = lan ? [lan.hostname, lan.address].filter(Boolean) : [`preview-${tag}.localhost`];
+        if (active.get(run.id) !== run) break;
+        const hosts = run.lan ? [run.lan.hostname, run.lan.address].filter(Boolean) : [`preview-${run.tag}.localhost`];
         for (const host of hosts) run.origins.set(`${host}:${run.port}`, `http://${host}:${run.port}`);
         run.ready = true;
-        return previewStatus(project.id, hostname);
+        return;
       }
       await delay(100);
     }

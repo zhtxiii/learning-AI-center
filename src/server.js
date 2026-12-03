@@ -13,7 +13,7 @@ import { projectFiles } from './files.js';
 import { cancelProjectDownloads, sendProjectZip } from './project-download.js';
 import { prepareLan } from './lan.js';
 import { createUpload, getUpload, listUploads, turnUploads } from './uploads.js';
-import { previewStatus, shutdownPreviews, startPreview, stopPreview } from './preview.js';
+import { previewSettings, previewStatus, shutdownPreviews, startPreview, stopPreview } from './preview.js';
 
 if (!['darwin', 'linux'].includes(process.platform)) throw new Error('本服务支持 Linux 和 macOS。');
 const port = Number(process.env.PORT || 8765);
@@ -39,6 +39,8 @@ const assets = new Map([
   ['/', ['index.html', 'text/html']],
   ['/app.js', ['app.js', 'text/javascript']],
   ['/style.css', ['style.css', 'text/css']],
+  ['/preview', ['preview.html', 'text/html']],
+  ['/preview-launch.js', ['preview-launch.js', 'text/javascript']],
   ['/admin', ['admin.html', 'text/html']],
   ['/admin.js', ['admin.js', 'text/javascript']]
 ].map(([route, [file, type]]) => [route, { type, data: readFileSync(new URL(`../public/${file}`, import.meta.url)) }]));
@@ -179,13 +181,16 @@ const confirm = data => {
   if (data.confirm !== true) throw new HttpError(400, '请先确认此操作。');
 };
 
-function previewRequest(project, action, method, res, data, hostname) {
+function previewRequest(project, action, method, res, data, hostname, rememberSettings = false) {
   if (action === 'preview' && method === 'GET') {
-    return json(res, 200, project.disabled_reason === null ? previewStatus(project.id, hostname) : { status: 'disabled' });
+    return json(res, 200, project.disabled_reason === null
+      ? { ...previewStatus(project.id, hostname), settings: previewSettings(project.id) }
+      : { status: 'disabled' });
   }
   if (method !== 'POST') throw new HttpError(405, '请求方式无效。');
   if (action === 'preview/stop') return json(res, 200, stopPreview(project.id));
-  return startPreview(enabledProject(project.id), data, lan, hostname).then(status => json(res, 200, status));
+  return startPreview(enabledProject(project.id), data, lan, hostname, rememberSettings)
+    .then(status => json(res, 200, status));
 }
 
 async function serveAdmin(req, res, pathname, method, hostname) {
@@ -363,7 +368,7 @@ async function serve(req, res, origins) {
       }
       if (action.startsWith('preview')) {
         const data = method === 'POST' ? await body(req) : null;
-        return await previewRequest(enabledProject(id), action, method, res, data, hostname);
+        return await previewRequest(enabledProject(id), action, method, res, data, hostname, true);
       }
       if (uploadId) {
         if (method !== 'GET') throw new HttpError(405, '此地址用于读取项目资料。');

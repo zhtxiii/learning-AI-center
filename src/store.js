@@ -32,6 +32,10 @@ db.exec(`
     id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL,
     UNIQUE(user_id, name)
   );
+  CREATE TABLE IF NOT EXISTS project_preview_settings (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    command TEXT NOT NULL, directory TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS chats (
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL,
     thread_id TEXT, updated INTEGER NOT NULL

@@ -15,6 +15,8 @@ const qrDialog = byId('qr-dialog');
 const previewDialog = byId('preview-dialog');
 const previewForm = byId('preview-form');
 const filePanel = byId('files');
+const filesToggle = byId('files-toggle');
+const closeFiles = byId('close-files');
 
 const state = {
   user: null, register: false, agents: [], defaultAgent: 'codex', projects: [], project: null,
@@ -54,9 +56,10 @@ function navItem(text, selected, action) {
 
 function setAuthMode(register) {
   state.register = register;
-  byId('register-tab').setAttribute('aria-pressed', register);
-  byId('login-tab').setAttribute('aria-pressed', !register);
-  byId('auth-submit').textContent = register ? '创建账户' : '登录';
+  byId('auth-description').textContent = register ? '注册后就可以创建项目。' : '登录后继续你的项目。';
+  byId('auth-submit').textContent = register ? '注册' : '登录';
+  byId('auth-prompt').textContent = register ? '已有账号？' : '第一次来？';
+  byId('auth-toggle').textContent = register ? '返回登录' : '注册账号';
   authForm.elements.password.autocomplete = register ? 'new-password' : 'current-password';
   byId('auth-error').textContent = '';
 }
@@ -127,7 +130,11 @@ function renderLists() {
     }))
     : [element('p', '暂无项目', 'nav-hint')]));
   const accessible = state.project && !state.project.disabledReason;
-  for (const id of ['files-toggle', 'preview-project', 'manage-project']) byId(id).disabled = !accessible;
+  byId('project-tools').hidden = !accessible;
+  const previewLink = byId('preview-project');
+  previewLink.hidden = !accessible;
+  if (accessible) previewLink.href = '/preview?project=' + state.project.id;
+  else previewLink.removeAttribute('href');
   byId('project-name').textContent = state.project?.name || '工作区';
 }
 
@@ -369,7 +376,22 @@ async function updatePreview(project, action = '', options) {
   renderPreview();
   try {
     const status = await api('/projects/' + project.id + '/preview' + action, options);
-    if (state.project?.id === project.id) state.preview = status;
+    if (state.project?.id === project.id) {
+      state.preview = status;
+      if (options === undefined && status.settings) {
+        const { mode, command, directory } = previewForm.elements;
+        mode.value = status.settings.command ? 'command' : 'static';
+        command.value = status.settings.command;
+        directory.value = status.settings.directory;
+      }
+      if (status.status === 'starting') {
+        setTimeout(() => {
+          if (previewDialog.open && state.project === project && !state.previewsInProgress.has(project.id)) {
+            void updatePreview(project);
+          }
+        }, 700);
+      }
+    }
   } catch (error) {
     if (state.project?.id === project.id) byId('preview-error').textContent = error.message;
   } finally {
@@ -380,13 +402,23 @@ async function updatePreview(project, action = '', options) {
 
 function resetFiles() {
   state.filePath = '';
-  state.fileRequest++;
-  filePanel.hidden = true;
-  byId('files-toggle').setAttribute('aria-pressed', false);
+  setFilesOpen(false);
   for (const name of ['file-list', 'file-path', 'file-preview', 'upload-preview', 'upload-status']) {
     byId(name).replaceChildren();
   }
   for (const name of ['parent-dir', 'file-preview', 'upload-preview', 'upload-status']) byId(name).hidden = true;
+}
+
+function setFilesOpen(open) {
+  filePanel.hidden = !open;
+  filesToggle.setAttribute('aria-expanded', open);
+  if (!open) {
+    state.fileRequest++;
+    return;
+  }
+  filePanel.querySelector('.files-content').scrollTop = 0;
+  closeFiles.focus({ preventScroll: true });
+  void listFiles('');
 }
 
 async function listFiles(path) {
@@ -525,8 +557,7 @@ async function uploadFiles(input, attach) {
   renderConversation();
 }
 
-byId('login-tab').addEventListener('click', () => setAuthMode(false));
-byId('register-tab').addEventListener('click', () => setAuthMode(true));
+byId('auth-toggle').addEventListener('click', () => setAuthMode(!state.register));
 authForm.addEventListener('submit', async event => {
   event.preventDefault();
   const button = byId('auth-submit');
@@ -544,7 +575,7 @@ byId('logout').addEventListener('click', async () => {
   catch (error) { showChatError(error); }
 });
 byId('new-project').addEventListener('click', newProject);
-byId('preview-project').addEventListener('click', () => {
+byId('preview-settings').addEventListener('click', () => {
   if (!state.project || state.previewsInProgress.has(state.project.id)) return;
   state.preview = null;
   previewForm.reset();
@@ -705,11 +736,10 @@ byId('stop').addEventListener('click', async () => {
   catch (error) { if (state.project === project) showChatError(error); }
   finally { button.disabled = false; }
 });
-byId('files-toggle').addEventListener('click', () => {
-  filePanel.hidden = !filePanel.hidden;
-  byId('files-toggle').setAttribute('aria-pressed', !filePanel.hidden);
-  if (!filePanel.hidden) listFiles('');
-  else state.fileRequest++;
+filesToggle.addEventListener('click', () => setFilesOpen(filePanel.hidden));
+closeFiles.addEventListener('click', () => {
+  setFilesOpen(false);
+  filesToggle.focus({ preventScroll: true });
 });
 byId('refresh-files').addEventListener('click', () => listFiles(state.filePath));
 byId('parent-dir').addEventListener('click', () => listFiles(state.filePath.split('/').slice(0, -1).join('/')));
